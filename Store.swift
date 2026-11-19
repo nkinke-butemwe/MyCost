@@ -173,9 +173,9 @@ final class Store: ObservableObject {
     }
     /// Group balance. Third-party sheets are left out so money is not counted twice.
     func groupBalance(_ groupID: UUID?) -> Double {
-        sheets(in: groupID).filter { !$0.isThirdParty }.reduce(0) { $0 + balance(of: $1) }
+        sheets(in: groupID).filter { countsInTotals($0) }.reduce(0) { $0 + balanceInHome(of: $1) }
     }
-    var totalBalance: Double { sheets.filter { !$0.isThirdParty }.reduce(0) { $0 + balance(of: $1) } }
+    var totalBalance: Double { sheets.filter { countsInTotals($0) }.reduce(0) { $0 + balanceInHome(of: $1) } }
 
     private func mutateSheet(_ id: UUID, _ body: (inout CostSheet) -> Void) {
         guard let i = sheets.firstIndex(where: { $0.id == id }) else { return }
@@ -191,13 +191,32 @@ final class Store: ObservableObject {
     }
 
     func addSheet(name: String, groupID: UUID?, isThirdParty: Bool = false, linked: [UUID] = [],
-                  initialBalance: Double? = nil) {
+                  initialBalance: Double? = nil, currencyCode: String? = nil,
+                  initialHomeValue: Double? = nil, includeInTotals: Bool? = nil) {
         var s = CostSheet(name: name, groupID: groupID, isThirdParty: isThirdParty,
                           linkedSheetIDs: isThirdParty ? linked : [])
         s.initialBalance = initialBalance
+        if !isThirdParty, let c = currencyCode, c != self.currencyCode {
+            s.currencyCode = c
+            s.initialHomeValue = initialHomeValue
+        }
+        s.includeInTotals = includeInTotals
         sheets.append(s)
     }
     func setInitialBalance(_ id: UUID, _ value: Double?) { mutateSheet(id) { $0.initialBalance = value } }
+    /// Gives a sheet another currency (nil or the app currency = a normal sheet).
+    func setSheetCurrency(_ id: UUID, code: String?, homeValue: Double?, includeInTotals: Bool?) {
+        mutateSheet(id) { s in
+            if let c = code, c != self.currencyCode {
+                s.currencyCode = c
+                s.initialHomeValue = homeValue
+            } else {
+                s.currencyCode = nil
+                s.initialHomeValue = nil
+            }
+            s.includeInTotals = includeInTotals
+        }
+    }
     func setThirdParty(_ id: UUID, enabled: Bool, linked: [UUID]) {
         mutateSheet(id) { $0.isThirdParty = enabled; if enabled { $0.linkedSheetIDs = linked } }
     }
@@ -285,7 +304,7 @@ final class Store: ObservableObject {
 
     /// Moves money between two sheets: an expense in `from` and an income in `to`.
     func addTransfer(from: UUID, to: UUID, amount: Double, date: Date, note: String,
-                     fee: Double? = nil, outID: UUID? = nil, inID: UUID? = nil) {
+                     fee: Double? = nil, outID: UUID? = nil, inID: UUID? = nil, received: Double? = nil) {
         guard from != to, amount > 0,
               let src = sheets.first(where: { $0.id == from }),
               let dst = sheets.first(where: { $0.id == to }) else { return }
@@ -294,10 +313,15 @@ final class Store: ObservableObject {
         out.date = date; out.note = note; out.transfer = dst.name; out.transferID = link
         if let outID { out.id = outID }
         if let fee, fee > 0 { out.fee = fee }   // the charge is paid by the sending sheet
-        var inn = Entry(amount: -amount)
+        var inn = Entry(amount: -(received ?? amount))   // `received` differs from `amount` between currencies
         inn.date = date; inn.note = note; inn.transfer = src.name; inn.transferID = link
         if let inID { inn.id = inID }
         mutateSheet(from) { $0.entries.append(out) }
+        if isForeign(dst) {
+            // What the money coming in cost in the app currency: what was sent, or the FIFO value of what left another foreign sheet.
+            if !isForeign(src) { inn.homeAmount = amount }
+            else if let updated = sheets.first(where: { $0.id == from }) { inn.homeAmount = valuation(of: updated).amount[out.id] }
+        }
         mutateSheet(to) { $0.entries.append(inn) }
     }
 
@@ -311,6 +335,10 @@ final class Store: ObservableObject {
             s.entries[i].amount = sign * (original - taken)
             var new = part
             new.amount = sign * taken
+            if let h = s.entries[i].homeAmount, original > 0 {
+                s.entries[i].homeAmount = h * (original - taken) / original
+                new.homeAmount = h * taken / original
+            }
             s.entries.append(new)
         }
     }
@@ -325,7 +353,15 @@ final class Store: ObservableObject {
             for si in sheets.indices {
                 for ei in sheets[si].entries.indices
                 where sheets[si].entries[ei].transferID == tid && sheets[si].entries[ei].id != entry.id {
-                    sheets[si].entries[ei].amount = -entry.amount
+                    let other = sheets[si]
+                    if let here = sheets.first(where: { $0.id == sheetID }), currency(of: here) != currency(of: other) {
+                        // Different currencies: the amounts differ on purpose. A foreign receiving half follows what was sent.
+                        if !isForeign(here) && isForeign(other) && entry.amount > 0 {
+                            sheets[si].entries[ei].homeAmount = abs(entry.amount)
+                        }
+                    } else {
+                        sheets[si].entries[ei].amount = -entry.amount
+                    }
                     sheets[si].entries[ei].date = entry.date
                     sheets[si].entries[ei].note = entry.note
                 }
@@ -356,11 +392,11 @@ final class Store: ObservableObject {
         if src.isThirdParty {
             guard let funding = entry.fundingSheetID else { return [] }
             return sheets.filter { s in
-                s.id != sheetID && (s.id == funding || (s.isThirdParty && s.linkedSheetIDs.contains(funding)))
+                s.id != sheetID && currency(of: s) == currency(of: src) && (s.id == funding || (s.isThirdParty && s.linkedSheetIDs.contains(funding)))
             }
         }
         return sheets.filter { s in
-            s.id != sheetID && (!s.isThirdParty || s.linkedSheetIDs.contains(sheetID))
+            s.id != sheetID && currency(of: s) == currency(of: src) && (!s.isThirdParty || s.linkedSheetIDs.contains(sheetID))
         }
     }
 
@@ -611,12 +647,12 @@ extension Store {
             for e in sheet.entries.sorted(by: { $0.date > $1.date }) {
                 let income = e.amount < 0 ? amt(-e.amount) : ""
                 let expense = e.amount < 0 ? "" : amt(e.amount)
-                lines.append([df.string(from: e.date), sheet.name, income, expense, currencyCode,
+                lines.append([df.string(from: e.date), sheet.name, income, expense, currency(of: sheet),
                               e.transfer, category(e.categoryID)?.name ?? "", e.note, e.place, e.address]
                     .map(q).joined(separator: ","))
                 // An attached fee is exported as its own charge entry (always an expense).
                 if let fee = e.fee, fee > 0 {
-                    lines.append([df.string(from: e.date), sheet.name, "", amt(fee), currencyCode,
+                    lines.append([df.string(from: e.date), sheet.name, "", amt(fee), currency(of: sheet),
                                   "", category(feeCategoryID)?.name ?? "Transaction charges",
                                   "Charge: " + e.displayName, e.place, ""]
                         .map(q).joined(separator: ","))
@@ -721,5 +757,115 @@ extension Store {
         var seen = Set<String>(), out: [String] = []
         for s in sheets { for e in s.entries { for t in e.tags where seen.insert(t.lowercased()).inserted { out.append(t) } } }
         return out.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+}
+
+// MARK: - Foreign-currency sheets (first in, first out)
+
+/// What a foreign-currency sheet's entries are worth in the app currency, worked out first in, first out.
+struct SheetValuation {
+    /// App-currency value of each entry's amount, with the entry's own sign (expense positive, income negative).
+    var amount: [UUID: Double] = [:]
+    /// App-currency value of each entry's attached fee.
+    var fee: [UUID: Double] = [:]
+    /// What the money still in the sheet is worth in the app currency.
+    var balanceHome = 0.0
+}
+
+extension Store {
+    func isForeign(_ s: CostSheet) -> Bool {
+        guard let c = s.currencyCode else { return false }
+        return c != currencyCode
+    }
+    func currency(of s: CostSheet) -> String { isForeign(s) ? (s.currencyCode ?? currencyCode) : currencyCode }
+    func money(_ value: Double, in s: CostSheet) -> String { Self.money(value, code: currency(of: s)) }
+    /// Third-party sheets never count; others follow their switch (default: foreign sheets off).
+    func countsInTotals(_ s: CostSheet) -> Bool { !s.isThirdParty && (s.includeInTotals ?? !isForeign(s)) }
+    /// Balance in the app currency (a foreign sheet's balance is valued first in, first out).
+    func balanceInHome(of s: CostSheet) -> Double { isForeign(s) ? valuation(of: s).balanceHome : balance(of: s) }
+
+    /// Values every entry of a foreign sheet in the app currency. Money coming in forms lots (opening balance,
+    /// transfers in, income) with the rate it cost; money going out (expenses, fees, transfers out) uses the oldest lots first.
+    /// Incoming money without a known cost uses the latest known rate; the opening balance without a cost uses the first rate found.
+    func valuation(of sheet: CostSheet) -> SheetValuation {
+        var v = SheetValuation()
+        let ordered = sheet.entries.enumerated().sorted { a, b in
+            if a.element.date != b.element.date { return a.element.date < b.element.date }
+            let ai = a.element.amount < 0, bi = b.element.amount < 0
+            if ai != bi { return ai }   // money in before money out at the same moment
+            return a.offset < b.offset
+        }.map(\.element)
+
+        let opening = sheet.initialBalance ?? 0
+        let openingHome = sheet.initialHomeValue ?? 0
+        var fallback = 1.0
+        if opening > 0, openingHome > 0 {
+            fallback = openingHome / opening
+        } else if let e = ordered.first(where: { $0.amount < 0 && ($0.homeAmount ?? 0) > 0 }), let h = e.homeAmount {
+            fallback = h / -e.amount
+        }
+        var lots: [(units: Double, rate: Double)] = []
+        var short = 0.0            // spent beyond what the lots held
+        var last = fallback        // rate of the lot touched last
+        var lastPriced = fallback  // rate of the latest incoming money with a known cost
+        if opening > 0 {
+            let r = openingHome > 0 ? openingHome / opening : fallback
+            lots.append((opening, r))
+            last = r
+            lastPriced = r
+        } else if opening < 0 {
+            short = -opening
+        }
+
+        func take(_ units: Double) -> Double {
+            var need = units, cost = 0.0
+            while need > 0.000001, !lots.isEmpty {
+                let use = min(need, lots[0].units)
+                cost += use * lots[0].rate
+                last = lots[0].rate
+                lots[0].units -= use
+                need -= use
+                if lots[0].units <= 0.000001 { lots.removeFirst() }
+            }
+            if need > 0.000001 { cost += need * last; short += need }
+            return cost
+        }
+
+        for e in ordered {
+            if e.amount < 0 {
+                let u = -e.amount
+                let known = (e.homeAmount ?? 0) > 0
+                let h = known ? (e.homeAmount ?? 0) : u * lastPriced
+                if known { lastPriced = h / u }
+                last = h / u
+                let cancel = min(short, u)
+                short -= cancel
+                if u - cancel > 0.000001 { lots.append((u - cancel, h / u)) }
+                v.amount[e.id] = -h
+            } else if e.amount > 0 {
+                v.amount[e.id] = take(e.amount)
+            }
+            if let f = e.fee, f > 0 { v.fee[e.id] = take(f) }
+        }
+        v.balanceHome = lots.reduce(0) { $0 + $1.units * $1.rate } - short * last
+        return v
+    }
+
+    /// Valuations of every foreign sheet, by sheet id. Compute once per screen, then use the helpers below.
+    func valuations() -> [UUID: SheetValuation] {
+        var out: [UUID: SheetValuation] = [:]
+        for s in sheets where isForeign(s) { out[s.id] = valuation(of: s) }
+        return out
+    }
+    func homeAmount(_ e: Entry, _ sheetID: UUID, _ v: [UUID: SheetValuation]) -> Double {
+        v[sheetID]?.amount[e.id] ?? e.amount
+    }
+    func homeFee(_ e: Entry, _ sheetID: UUID, _ v: [UUID: SheetValuation]) -> Double {
+        if let val = v[sheetID] { return val.fee[e.id] ?? 0 }
+        return e.fee ?? 0
+    }
+    /// Like `feePortion(_:)`, in the app currency.
+    func feePortion(_ e: Entry, in sheetID: UUID, _ v: [UUID: SheetValuation]) -> Double {
+        homeFee(e, sheetID, v) + (isFeeEntry(e) ? homeAmount(e, sheetID, v) : 0)
     }
 }

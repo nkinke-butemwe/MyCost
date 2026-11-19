@@ -17,10 +17,18 @@ struct SheetHeroPager: View {
                 TabView(selection: $page) {
                     heroPage(title: sheet.name,
                              subtitle: "\(sheet.entries.count.formatted()) \(sheet.entries.count == 1 ? "entry" : "entries")",
-                             amount: store.balance(of: sheet), caption: "Balance").tag(0)
-                    heroPage(title: sheet.name,
-                             subtitle: loanSubtitle,
-                             amount: extras.owedToSheet(sheet.id), caption: "Owed to this sheet").tag(1)
+                             amountText: store.money(store.balance(of: sheet), in: sheet), caption: "Balance").tag(0)
+                    Group {
+                        if store.isForeign(sheet) {
+                            heroPage(title: sheet.name, subtitle: "First in, first out",
+                                     amountText: store.money(store.valuation(of: sheet).balanceHome),
+                                     caption: "Worth in \(store.currencyCode)")
+                        } else {
+                            heroPage(title: sheet.name, subtitle: loanSubtitle,
+                                     amountText: store.money(extras.owedToSheet(sheet.id)), caption: "Owed to this sheet")
+                        }
+                    }
+                    .tag(1)
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
 
@@ -58,7 +66,7 @@ struct SheetHeroPager: View {
         return owes > 0.004 ? base + " · owes " + store.money(owes) : base
     }
 
-    private func heroPage(title: String, subtitle: String, amount: Double, caption: String) -> some View {
+    private func heroPage(title: String, subtitle: String, amountText: String, caption: String) -> some View {
         VStack(spacing: 2) {
             VStack(spacing: 1) {
                 Text(title)
@@ -69,7 +77,7 @@ struct SheetHeroPager: View {
                     .lineLimit(1).minimumScaleFactor(0.6)
             }
             .padding(.horizontal, 68)
-            Text(store.money(amount))
+            Text(amountText)
                 .font(.system(size: 42, weight: .medium, design: .rounded).monospacedDigit())
                 .lineLimit(1).minimumScaleFactor(0.4)
                 .padding(.horizontal, 16)
@@ -118,7 +126,7 @@ struct LoansView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
                     Button { showAdd = true } label: { Image(systemName: "plus") }
-                        .disabled(store.sheets.filter { !$0.isThirdParty }.isEmpty)
+                        .disabled(store.sheets.filter { !$0.isThirdParty && !store.isForeign($0) }.isEmpty)
                 }
             }
             .sheet(isPresented: $showAdd) { AddLoanView() }
@@ -167,7 +175,7 @@ struct AddLoanView: View {
     @State private var feeText = ""
     @FocusState private var focused: Bool
 
-    private var sheets: [CostSheet] { store.sheets.filter { !$0.isThirdParty } }
+    private var sheets: [CostSheet] { store.sheets.filter { !$0.isThirdParty && !store.isForeign($0) } }
     private var feeParsed: (value: Double?, invalid: Bool) { AmountMath.fee(feeText) }
     private var amount: Double? {
         guard let v = AmountMath.evaluate(amountText), v > 0 else { return nil }
@@ -439,7 +447,7 @@ struct StashView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
                     Button { showAdd = true } label: { Image(systemName: "plus") }
-                        .disabled(store.sheets.filter { !$0.isThirdParty }.isEmpty)
+                        .disabled(store.sheets.filter { !$0.isThirdParty && !store.isForeign($0) }.isEmpty)
                 }
             }
             .sheet(isPresented: $showAdd) { AddStashView() }
@@ -455,7 +463,7 @@ struct AddStashView: View {
     @State private var coins = true
     @State private var sheetID: UUID?
     @FocusState private var focused: Bool
-    private var sheets: [CostSheet] { store.sheets.filter { !$0.isThirdParty } }
+    private var sheets: [CostSheet] { store.sheets.filter { !$0.isThirdParty && !store.isForeign($0) } }
 
     var body: some View {
         NavigationStack {

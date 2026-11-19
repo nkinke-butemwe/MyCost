@@ -293,13 +293,19 @@ struct SheetCard: View {
                 Text(sheet.name)
                     .font(.caption.weight(.medium)).textCase(.uppercase).tracking(3)
                     .foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
-                Text(store.money(store.balance(of: sheet)))
+                Text(store.money(store.balance(of: sheet), in: sheet))
                     .font(.system(size: 26, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundStyle(.primary)
                     .lineLimit(1).minimumScaleFactor(0.5)
                 Text("\(sheet.entries.count.formatted()) \(sheet.entries.count == 1 ? "entry" : "entries")" + (sheet.isThirdParty ? " · Third-party" : ""))
                     .font(.caption2).textCase(.uppercase).tracking(2)
                     .foregroundStyle(.secondary)
+                if store.isForeign(sheet) {
+                    Text("≈ " + store.money(store.valuation(of: sheet).balanceHome)
+                         + (store.countsInTotals(sheet) ? "" : " · not in totals"))
+                        .font(.caption2).textCase(.uppercase).tracking(2)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer(minLength: 8)
             Group {
@@ -326,7 +332,8 @@ struct SearchResultRow: View {
         VStack(alignment: .leading, spacing: 5) {
             Text("\(hit.sheet.name) · \(hit.entry.date.formatted(date: .abbreviated, time: .omitted))")
                 .font(.caption).foregroundStyle(.secondary)
-            EntryRow(entry: hit.entry, noBackground: hit.sheet.iconNoBackground == true)
+            EntryRow(entry: hit.entry, noBackground: hit.sheet.iconNoBackground == true,
+                     currencyCode: store.currency(of: hit.sheet))
         }
     }
 }
@@ -339,6 +346,9 @@ struct NewSheetView: View {
     @State private var isThirdParty = false
     @State private var linked: Set<UUID> = []
     @State private var initialText = ""
+    @State private var currencyCode: String?
+    @State private var homeText = ""
+    @State private var includeInTotals: Bool?
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -360,7 +370,10 @@ struct NewSheetView: View {
                     }
                     .listRowBackground(Theme.card)
                 }
-                InitialBalanceSection(text: $initialText)
+                SheetCurrencySection(code: $currencyCode, includeInTotals: $includeInTotals, locked: isThirdParty)
+                InitialBalanceSection(text: $initialText, code: isThirdParty ? nil : currencyCode)
+                SheetCurrencyDetailsSection(code: currencyCode, homeText: $homeText,
+                                            includeInTotals: $includeInTotals, isThirdParty: isThirdParty)
                 ThirdPartySection(excluding: nil, isOn: $isThirdParty, linked: $linked)
             }
             .themedNav("New Cost Sheet")
@@ -370,10 +383,14 @@ struct NewSheetView: View {
                     Button("Create") {
                         store.addSheet(name: name.trimmed, groupID: groupID,
                                        isThirdParty: isThirdParty, linked: Array(linked),
-                                       initialBalance: InitialBalanceSection.parse(initialText).value)
+                                       initialBalance: InitialBalanceSection.parse(initialText).value,
+                                       currencyCode: isThirdParty ? nil : currencyCode,
+                                       initialHomeValue: SheetCurrencyDetailsSection.parse(homeText).value,
+                                       includeInTotals: includeInTotals)
                         dismiss()
                     }.disabled(name.trimmed.isEmpty || (isThirdParty && linked.isEmpty)
-                               || InitialBalanceSection.parse(initialText).invalid)
+                               || InitialBalanceSection.parse(initialText).invalid
+                               || SheetCurrencyDetailsSection.parse(homeText).invalid)
                 }
             }
             .keyboardDoneToolbar()
@@ -429,9 +446,34 @@ struct TransferView: View {
     @State private var date = Date.now
     @State private var note = ""
     @State private var feeText = ""
+    @State private var receivedText = ""
     @FocusState private var focused: Bool
 
     private var candidates: [CostSheet] { store.sheets.filter { !$0.isThirdParty } }
+    private var fromSheet: CostSheet? { candidates.first { $0.id == fromID } }
+    private var toSheet: CostSheet? { candidates.first { $0.id == toID } }
+    private var fromCode: String { fromSheet.map { store.currency(of: $0) } ?? store.currencyCode }
+    private var toCode: String { toSheet.map { store.currency(of: $0) } ?? store.currencyCode }
+    /// The two sheets hold different currencies, so what was sent and what arrived are typed separately.
+    private var crossCurrency: Bool {
+        guard let f = fromSheet, let t = toSheet else { return false }
+        return store.currency(of: f) != store.currency(of: t)
+    }
+    /// Two different foreign currencies cannot be linked (go through an app-currency sheet).
+    private var unsupportedPair: Bool {
+        guard crossCurrency, let f = fromSheet, let t = toSheet else { return false }
+        return store.isForeign(f) && store.isForeign(t)
+    }
+    private var parsedReceived: Double? {
+        guard let v = AmountMath.evaluate(receivedText), v > 0 else { return nil }
+        return (v * 100).rounded() / 100
+    }
+    private var rateText: String? {
+        guard crossCurrency, !unsupportedPair, let sent = parsedAmount, let got = parsedReceived else { return nil }
+        let fromIsHome = fromCode == store.currencyCode
+        let rate = fromIsHome ? sent / got : got / sent
+        return "1 \(fromIsHome ? toCode : fromCode) = \(store.currencySymbol)" + String(format: "%.4f", rate)
+    }
 
     private var parsedAmount: Double? {
         guard let value = Double(amountText.trimmed.replacingOccurrences(of: Locale.current.decimalSeparator ?? ".", with: ".")),
@@ -440,6 +482,7 @@ struct TransferView: View {
     }
     private var canSave: Bool {
         parsedAmount != nil && fromID != nil && toID != nil && fromID != toID
+            && (!crossCurrency || (parsedReceived != nil && !unsupportedPair))
     }
 
     var body: some View {
@@ -447,7 +490,7 @@ struct TransferView: View {
             Form {
                 Section("Amount") {
                     HStack {
-                        Text(store.currencySymbol).foregroundStyle(.secondary)
+                        Text(Store.currencySymbol(for: fromCode)).foregroundStyle(.secondary)
                         TextField("Amount", text: $amountText)
                             .keyboardType(.decimalPad)
                             .multilineTextAlignment(.trailing)
@@ -459,7 +502,7 @@ struct TransferView: View {
                     HStack {
                         Text("Fee").foregroundStyle(.secondary)
                         Spacer()
-                        Text(store.currencySymbol).foregroundStyle(.secondary)
+                        Text(Store.currencySymbol(for: fromCode)).foregroundStyle(.secondary)
                         TextField("0", text: $feeText)
                             .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
                             .autocorrectionDisabled().frame(maxWidth: 120).focused($focused)
@@ -483,6 +526,24 @@ struct TransferView: View {
                          : "Adds an expense to the From sheet and an income to the To sheet. Third-party sheets are not listed.")
                 }
                 .listRowBackground(Theme.card)
+                if crossCurrency {
+                    Section {
+                        HStack {
+                            Text("Received").foregroundStyle(.secondary)
+                            Spacer()
+                            Text(Store.currencySymbol(for: toCode)).foregroundStyle(.secondary)
+                            TextField("Amount received", text: $receivedText)
+                                .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
+                                .autocorrectionDisabled().frame(maxWidth: 160).focused($focused)
+                        }
+                    } header: { Text("Currency conversion") } footer: {
+                        Text(unsupportedPair
+                             ? "Moving between two foreign currencies is not supported. Go through a \(store.currencyCode) sheet."
+                             : (rateText.map { "Rate: " + $0 + ". Type what really left and what really arrived." }
+                                ?? "Type what really left and what really arrived; the rate is worked out from the two."))
+                    }
+                    .listRowBackground(Theme.card)
+                }
                 Section("Date and time") {
                     DateScroller(title: "Date and time", date: $date)
                 }
@@ -500,7 +561,8 @@ struct TransferView: View {
                     Button("Save") {
                         guard let amount = parsedAmount, let f = fromID, let t = toID else { return }
                         store.addTransfer(from: f, to: t, amount: amount, date: date, note: note.trimmed,
-                                          fee: AmountMath.fee(feeText).value)
+                                          fee: AmountMath.fee(feeText).value,
+                                          received: crossCurrency ? parsedReceived : nil)
                         store.save()
                         dismiss()
                     }.disabled(!canSave || AmountMath.fee(feeText).invalid)

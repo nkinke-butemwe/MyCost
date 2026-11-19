@@ -146,12 +146,15 @@ struct OverviewView: View {
         var spent = [Double](repeating: 0, count: n)
         var income = [Double](repeating: 0, count: n)
         guard let end = cal.date(byAdding: .month, value: 1, to: start) else { return (spent, income) }
+        let vals = store.valuations()   // foreign-currency sheets, valued first in, first out
         for s in list {
             for e in s.entries where e.transferID == nil && e.transfer != "Loan" && !e.isStashMove && e.date >= start && e.date < end {
                 let d = cal.component(.day, from: e.date) - 1
                 guard d >= 0, d < n else { continue }
-                if e.amount > 0 { spent[d] += e.amount } else { income[d] += -e.amount }
-                if let fee = e.fee, fee > 0 { spent[d] += fee }
+                let amt = store.homeAmount(e, s.id, vals)
+                if amt > 0 { spent[d] += amt } else { income[d] += -amt }
+                let fee = store.homeFee(e, s.id, vals)
+                if fee > 0 { spent[d] += fee }
             }
         }
         return (spent, income)
@@ -358,7 +361,7 @@ struct OverviewView: View {
                     Line()
                         .stroke(Color.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [0.5, 5]))
                         .frame(height: 1).padding(.top, 10)
-                    Text(store.money(store.balance(of: sheet))).monospacedDigit().lineLimit(1)
+                    Text(store.money(store.balance(of: sheet), in: sheet)).monospacedDigit().lineLimit(1)
                 }
             }
         }
@@ -409,8 +412,12 @@ struct DaySummaryView: View {
     private struct DayGroup: Identifiable {
         let sheet: CostSheet
         let entries: [Entry]
+        /// In the app currency (foreign-currency sheets valued first in, first out).
+        let spent: Double
+        let income: Double
+        let values: SheetValuation?
         var id: UUID { sheet.id }
-        var net: Double { entries.reduce(0) { $0 + $1.cost } }
+        var net: Double { spent - income }
     }
 
     private func counted(_ e: Entry) -> Bool {
@@ -420,10 +427,18 @@ struct DaySummaryView: View {
     private var ownSheets: [CostSheet] { store.overviewSheets }
 
     private var groups: [DayGroup] {
-        ownSheets.compactMap { s in
+        let vals = store.valuations()
+        return ownSheets.compactMap { s -> DayGroup? in
             let es = s.entries.filter { cal.isDate($0.date, inSameDayAs: day) && counted($0) }
                 .sorted { $0.date > $1.date }
-            return es.isEmpty ? nil : DayGroup(sheet: s, entries: es)
+            guard !es.isEmpty else { return nil }
+            var spent = 0.0, income = 0.0
+            for e in es {
+                let a = store.homeAmount(e, s.id, vals)
+                spent += max(a, 0) + store.homeFee(e, s.id, vals)
+                income += max(-a, 0)
+            }
+            return DayGroup(sheet: s, entries: es, spent: spent, income: income, values: vals[s.id])
         }
     }
 
@@ -433,8 +448,8 @@ struct DaySummaryView: View {
     }
 
     private var all: [Entry] { groups.flatMap(\.entries) }
-    private var spent: Double { all.reduce(0) { $0 + max($1.amount, 0) + ($1.fee ?? 0) } }
-    private var income: Double { all.reduce(0) { $0 + max(-$1.amount, 0) } }
+    private var spent: Double { groups.reduce(0) { $0 + $1.spent } }
+    private var income: Double { groups.reduce(0) { $0 + $1.income } }
     private var net: Double { spent - income }
 
     var body: some View {
@@ -464,7 +479,8 @@ struct DaySummaryView: View {
                 ForEach(groups) { g in
                     Section {
                         ForEach(g.entries) { e in
-                            EntryRow(entry: e, noBackground: g.sheet.iconNoBackground == true)
+                            EntryRow(entry: e, noBackground: g.sheet.iconNoBackground == true,
+                                     currencyCode: store.currency(of: g.sheet), homeValue: g.values?.amount[e.id])
                         }
                     } header: {
                         HStack {

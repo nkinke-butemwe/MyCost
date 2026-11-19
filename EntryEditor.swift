@@ -25,6 +25,7 @@ struct EntryEditorView: View {
     @State private var presetID: UUID?
     @State private var saveAsPreset = false
     @State private var feeText: String
+    @State private var homeText: String
     @State private var feeTouched: Bool
     @State private var tags: [String] = []
     @State private var tagText = ""
@@ -57,6 +58,7 @@ struct EntryEditorView: View {
         _entry = State(initialValue: draft.entry)
         _entryType = State(initialValue: draft.entry.type)
         _feeText = State(initialValue: draft.entry.fee.map { Self.plain($0) } ?? "")
+        _homeText = State(initialValue: draft.entry.homeAmount.map { Self.plain($0) } ?? "")
         _amountText = State(initialValue: draft.isNew && !draft.prefilled ? "" : Self.plain(abs(draft.entry.amount)))
     }
 
@@ -72,6 +74,19 @@ struct EntryEditorView: View {
         return store.sheets.filter { s.linkedSheetIDs.contains($0.id) || $0.id == entry.fundingSheetID }
     }
     private var needsFunding: Bool { thirdPartySheet != nil && entry.fundingSheetID == nil }
+    private var thisSheet: CostSheet? { store.sheets.first { $0.id == sheetID } }
+    /// The sheet's own currency (the app currency unless the sheet was given another one).
+    private var sheetCode: String { thisSheet.map { store.currency(of: $0) } ?? store.currencyCode }
+    private var sheetSymbol: String { Store.currencySymbol(for: sheetCode) }
+    private func money(_ v: Double) -> String { Store.money(v, code: sheetCode) }
+    private var foreignSheet: Bool { thisSheet.map { store.isForeign($0) } ?? false }
+    /// Money coming in to a foreign-currency sheet can say what it cost in the app currency.
+    private var showsHome: Bool { foreignSheet && splitOf == nil && entryType == .income && !transferMode }
+    private var parsedHome: Double? {
+        guard !homeText.trimmed.isEmpty, let v = AmountMath.evaluate(homeText), v > 0 else { return nil }
+        return (v * 100).rounded() / 100
+    }
+    private var homeInvalid: Bool { showsHome && !homeText.trimmed.isEmpty && parsedHome == nil }
 
     /// The amount after any arithmetic the user typed (e.g. 12+3*2).
     private var parsedAmount: Double? {
@@ -96,13 +111,13 @@ struct EntryEditorView: View {
         if transferMode { return "Optional charge, paid by the sending sheet and kept with the transfer." }
         if let f = parsedFee, let a = parsedAmount {
             return entryType == .income
-                ? "You receive \(store.money(max(a - f, 0))) after the \(store.money(f)) fee."
-                : "Total cost \(store.money(a + f)) including the \(store.money(f)) fee."
+                ? "You receive \(money(max(a - f, 0))) after the \(money(f)) fee."
+                : "Total cost \(money(a + f)) including the \(money(f)) fee."
         }
         return "Optional transaction charge, kept with this entry instead of a separate one. You can type 2+0.5."
     }
     /// Other ordinary sheets a transfer can go to / come from.
-    private var transferOptions: [CostSheet] { store.sheets.filter { !$0.isThirdParty && $0.id != sheetID } }
+    private var transferOptions: [CostSheet] { store.sheets.filter { !$0.isThirdParty && $0.id != sheetID && store.currency(of: $0) == sheetCode } }
     private var canTransfer: Bool { isNew && splitOf == nil && thirdPartySheet == nil && !transferOptions.isEmpty }
     private var tagSuggestions: [String] {
         let q = tagText.trimmed.replacingOccurrences(of: "#", with: "")
@@ -129,7 +144,7 @@ struct EntryEditorView: View {
                             HStack {
                                 Text("Fee").foregroundStyle(.secondary)
                                 Spacer()
-                                Text(store.currencySymbol).foregroundStyle(.secondary)
+                                Text(sheetSymbol).foregroundStyle(.secondary)
                                 TextField("0", text: $feeText)
                                     .keyboardType(.numbersAndPunctuation)
                                     .multilineTextAlignment(.trailing)
@@ -139,6 +154,24 @@ struct EntryEditorView: View {
                                     .onChange(of: feeText) { _, _ in if focus == .fee { feeTouched = true } }
                             }
                         } footer: { Text(feeFooter) }
+                        .listRowBackground(Theme.card)
+                    }
+                    if showsHome {
+                        Section {
+                            HStack {
+                                Text("Worth in \(store.currencyCode)").foregroundStyle(.secondary)
+                                Spacer()
+                                Text(store.currencySymbol).foregroundStyle(.secondary)
+                                TextField("Optional", text: $homeText)
+                                    .keyboardType(.numbersAndPunctuation)
+                                    .multilineTextAlignment(.trailing)
+                                    .autocorrectionDisabled()
+                                    .frame(maxWidth: 140)
+                            }
+                        } footer: {
+                            Text(homeInvalid ? "Check the calculation."
+                                 : "What this money cost in \(store.currencyCode). Spending is valued first in, first out. If empty, the latest known rate is used.")
+                        }
                         .listRowBackground(Theme.card)
                     }
                     if transferMode {
@@ -169,9 +202,9 @@ struct EntryEditorView: View {
                     if let o = splitOf {
                         Section {
                             if let r = splitRemaining, r > 0 {
-                                Text("The original keeps \(store.money(r)).")
+                                Text("The original keeps \(money(r)).")
                             } else {
-                                Text("Enter an amount below \(store.money(abs(o.amount))). It is taken from the original entry.")
+                                Text("Enter an amount below \(money(abs(o.amount))). It is taken from the original entry.")
                             }
                         }
                         .foregroundStyle(.secondary)
@@ -296,7 +329,7 @@ struct EntryEditorView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save", action: save)
-                        .disabled(parsedAmount == nil || photoLoading || needsFunding || splitInvalid || feeInvalid
+                        .disabled(parsedAmount == nil || photoLoading || needsFunding || splitInvalid || feeInvalid || homeInvalid
                                    || (transferMode && transferTarget == nil))
                 }
                 ToolbarItemGroup(placement: .keyboard) {
@@ -334,7 +367,7 @@ struct EntryEditorView: View {
     private var amountBand: some View {
         VStack(spacing: 4) {
             HStack(spacing: 8) {
-                Text(store.currencySymbol)
+                Text(sheetSymbol)
                     .font(.system(size: 26, weight: .semibold, design: .rounded))
                     .opacity(0.85)
                 TextField("", text: $amountText,
@@ -350,7 +383,7 @@ struct EntryEditorView: View {
             .padding(.horizontal, 24)
             if AmountMath.hasOperator(amountText) {
                 if let v = parsedAmount {
-                    Text("= \(store.money(v))").font(.subheadline.weight(.semibold).monospacedDigit()).opacity(0.9)
+                    Text("= \(money(v))").font(.subheadline.weight(.semibold).monospacedDigit()).opacity(0.9)
                 } else {
                     Text("Check the calculation").font(.subheadline).opacity(0.9)
                 }
@@ -492,6 +525,7 @@ struct EntryEditorView: View {
         }
         entry.amount = entryType == .income ? -amount : amount
         entry.fee = showsFee ? parsedFee : nil
+        entry.homeAmount = showsHome ? parsedHome : nil
         entry.place = entry.place.trimmed
         entry.note = entry.note.trimmed
         if let original = splitOf {

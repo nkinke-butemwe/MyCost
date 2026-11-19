@@ -80,6 +80,7 @@ struct PieChartView: View {
     private var slices: [PieSlice] {
         var totals: [String: (label: String, value: Double, color: Color?)] = [:]
         let feeColor: Color? = .orange
+        let vals = store.valuations()   // foreign-currency sheets, valued first in, first out
         for row in filteredEntries {
             let e = row.entry
             let key: String, label: String, color: Color?
@@ -95,14 +96,15 @@ struct PieChartView: View {
             case .sheet:
                 key = row.sheetID.uuidString; label = row.sheetName; color = nil
             }
-            let feePart = store.feePortion(e)
+            let feePart = store.feePortion(e, in: row.sheetID, vals)
+            let amt = store.homeAmount(e, row.sheetID, vals)
             if feesOwnSlice && feePart > 0 {
                 // Attached fees and charge entries are pulled out of their slice into one "Fees" slice.
-                let rest = store.isFeeEntry(e) ? 0 : e.amount
+                let rest = store.isFeeEntry(e) ? 0 : amt
                 if rest != 0 { totals[key, default: (label, 0, color)].value += rest }
                 totals["fees-slice", default: ("Fees", 0, feeColor)].value += feePart
             } else {
-                totals[key, default: (label, 0, color)].value += e.cost
+                totals[key, default: (label, 0, color)].value += amt + store.homeFee(e, row.sheetID, vals)
             }
         }
         // Pie charts can only show positive values.
@@ -112,7 +114,10 @@ struct PieChartView: View {
         }
     }
 
-    private var feeTotal: Double { filteredEntries.reduce(0) { $0 + store.feePortion($1.entry) } }
+    private var feeTotal: Double {
+        let vals = store.valuations()
+        return filteredEntries.reduce(0) { $0 + store.feePortion($1.entry, in: $1.sheetID, vals) }
+    }
 
     /// "Fees: K 12.00 (3.4% of spending)": attached fees plus charge entries, against the charted total.
     private var feeLine: String? {

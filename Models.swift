@@ -57,6 +57,8 @@ struct Entry: Identifiable, Codable, Hashable {
     var cost: Double { amount + (fee ?? 0) }
     /// Free-form labels; an entry can have several.
     var tags: [String] = []
+    /// Money coming in to a foreign-currency sheet: what it cost in the app currency (e.g. the kwacha paid).
+    var homeAmount: Double?
     var type: EntryType {
         get { amount < 0 ? .income : .expense }
         set { amount = newValue == .income ? -abs(amount) : abs(amount) }
@@ -66,7 +68,7 @@ struct Entry: Identifiable, Codable, Hashable {
     init(amount: Double) { self.amount = amount }
 
     private enum CodingKeys: String, CodingKey {
-        case id, amount, date, categoryID, place, note, photoData, title, transfer, address, fundingSheetID, transferID, fee, tags
+        case id, amount, date, categoryID, place, note, photoData, title, transfer, address, fundingSheetID, transferID, fee, tags, homeAmount
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -85,6 +87,7 @@ struct Entry: Identifiable, Codable, Hashable {
         transferID = try c.decodeIfPresent(UUID.self, forKey: .transferID)
         fee = try c.decodeIfPresent(Double.self, forKey: .fee)
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        homeAmount = try c.decodeIfPresent(Double.self, forKey: .homeAmount)
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -101,6 +104,7 @@ struct Entry: Identifiable, Codable, Hashable {
         try c.encodeIfPresent(transferID, forKey: .transferID)
         try c.encodeIfPresent(fee, forKey: .fee)
         if !tags.isEmpty { try c.encode(tags, forKey: .tags) }
+        try c.encodeIfPresent(homeAmount, forKey: .homeAmount)
     }
 }
 
@@ -121,6 +125,12 @@ struct CostSheet: Identifiable, Codable, Hashable {
     var linkedSheetIDs: [UUID] = []
     /// Money already in the sheet before any entry; added to the balance.
     var initialBalance: Double?
+    /// Another currency (ISO code) for this sheet; nil = the app currency.
+    var currencyCode: String?
+    /// Foreign-currency sheets: what the opening balance cost in the app currency (optional).
+    var initialHomeValue: Double?
+    /// Whether the sheet counts in group and total balances; nil = yes for app-currency sheets, no for foreign ones.
+    var includeInTotals: Bool?
     /// Cost total: expenses minus income (used by charts and reports).
     var total: Double { entries.reduce(0) { $0 + $1.cost } }
     /// The sheet's own balance: income minus expenses. Use `Store.balance(of:)` for the displayed value.
@@ -134,7 +144,7 @@ struct CostSheet: Identifiable, Codable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, groupID, iconID, iconColorHex, iconNoBackground, entries, isThirdParty, linkedSheetIDs, initialBalance
+        case id, name, groupID, iconID, iconColorHex, iconNoBackground, entries, isThirdParty, linkedSheetIDs, initialBalance, currencyCode, initialHomeValue, includeInTotals
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -148,6 +158,9 @@ struct CostSheet: Identifiable, Codable, Hashable {
         isThirdParty = try c.decodeIfPresent(Bool.self, forKey: .isThirdParty) ?? false
         linkedSheetIDs = try c.decodeIfPresent([UUID].self, forKey: .linkedSheetIDs) ?? []
         initialBalance = try c.decodeIfPresent(Double.self, forKey: .initialBalance)
+        currencyCode = try c.decodeIfPresent(String.self, forKey: .currencyCode)
+        initialHomeValue = try c.decodeIfPresent(Double.self, forKey: .initialHomeValue)
+        includeInTotals = try c.decodeIfPresent(Bool.self, forKey: .includeInTotals)
     }
 }
 

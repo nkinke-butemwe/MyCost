@@ -68,6 +68,7 @@ struct SheetDetailView: View {
     private func content(_ sheet: CostSheet) -> some View {
         let grouped = Dictionary(grouping: sheet.entries) { Calendar.current.startOfDay(for: $0.date) }
         let days = grouped.keys.sorted(by: >)
+        let valuation: SheetValuation? = store.isForeign(sheet) ? store.valuation(of: sheet) : nil
         return VStack(spacing: 0) {
             SheetHeroPager(sheet: sheet,
                            onAdd: { draft = EntryDraft(entry: Entry(amount: 0), isNew: true) },
@@ -91,7 +92,8 @@ struct SheetDetailView: View {
                         if !isCollapsed {
                             ForEach(entries) { entry in
                                 Button { draft = EntryDraft(entry: entry, isNew: false) } label: {
-                                    EntryRow(entry: entry, noBackground: sheet.iconNoBackground == true)
+                                    EntryRow(entry: entry, noBackground: sheet.iconNoBackground == true,
+                                             currencyCode: store.currency(of: sheet), homeValue: valuation?.amount[entry.id])
                                 }
                                 .buttonStyle(.plain)
                                 .id(entry.id)
@@ -118,7 +120,7 @@ struct SheetDetailView: View {
                                     .font(.footnote.weight(.bold)).textCase(.uppercase).tracking(2)
                                     .foregroundStyle(.secondary)
                                 Spacer(minLength: 8)
-                                Text(store.money(dayBalance))
+                                Text(store.money(dayBalance, in: sheet))
                                     .font(.footnote.weight(.bold).monospacedDigit())
                                     .foregroundStyle(dayBalance >= 0 ? Theme.positive : Theme.negative)
                             }
@@ -325,12 +327,19 @@ struct SheetSettingsView: View {
     @State private var iconColorHex: String?
     @State private var noBackground = false
     @State private var initialText = ""
+    @State private var currencyCode: String?
+    @State private var homeText = ""
+    @State private var includeInTotals: Bool?
     @State private var loaded = false
     private static let defaultHex = "6FAEF0"
     private static let colorSwatches = ["6FAEF0", "F59E0B", "10B981", "EC4899", "8B5CF6",
                                         "EF4444", "14B8A6", "6366F1", "F97316", "6B7280"]
     private var tint: Color { Color(hex: iconColorHex ?? Self.defaultHex) }
     @FocusState private var focused: Bool
+    /// A third-party sheet (or one a third-party sheet draws from) stays in the app currency.
+    private var currencyLocked: Bool {
+        isThirdParty || store.sheets.contains { $0.isThirdParty && $0.linkedSheetIDs.contains(sheetID) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -400,7 +409,10 @@ struct SheetSettingsView: View {
                                 supportsOpacity: false)
                 }
                 .listRowBackground(Theme.card)
-                InitialBalanceSection(text: $initialText)
+                SheetCurrencySection(code: $currencyCode, includeInTotals: $includeInTotals, locked: currencyLocked)
+                InitialBalanceSection(text: $initialText, code: currencyLocked ? nil : currencyCode)
+                SheetCurrencyDetailsSection(code: currencyCode, homeText: $homeText,
+                                            includeInTotals: $includeInTotals, isThirdParty: currencyLocked)
                 ThirdPartySection(excluding: sheetID, isOn: $isThirdParty, linked: $linked)
             }
             .themedNav("Sheet Settings")
@@ -413,9 +425,13 @@ struct SheetSettingsView: View {
                         store.setSheetIcon(sheetID, to: iconID, colorHex: iconColorHex, noBackground: noBackground)
                         store.setThirdParty(sheetID, enabled: isThirdParty, linked: Array(linked))
                         store.setInitialBalance(sheetID, InitialBalanceSection.parse(initialText).value)
+                        store.setSheetCurrency(sheetID, code: currencyLocked ? nil : currencyCode,
+                                               homeValue: SheetCurrencyDetailsSection.parse(homeText).value,
+                                               includeInTotals: includeInTotals)
                         dismiss()
                     }.disabled(name.trimmed.isEmpty || (isThirdParty && linked.isEmpty)
-                               || InitialBalanceSection.parse(initialText).invalid)
+                               || InitialBalanceSection.parse(initialText).invalid
+                               || SheetCurrencyDetailsSection.parse(homeText).invalid)
                 }
             }
             .keyboardDoneToolbar()
@@ -423,6 +439,9 @@ struct SheetSettingsView: View {
                 guard !loaded, let s = store.sheets.first(where: { $0.id == sheetID }) else { return }
                 name = s.name; groupID = s.groupID; iconID = s.iconID; iconColorHex = s.iconColorHex; noBackground = s.iconNoBackground == true
                 initialText = s.initialBalance.map { InitialBalanceSection.plain($0) } ?? ""
+                currencyCode = s.currencyCode
+                homeText = s.initialHomeValue.map { InitialBalanceSection.plain($0) } ?? ""
+                includeInTotals = s.includeInTotals
                 isThirdParty = s.isThirdParty; linked = Set(s.linkedSheetIDs); loaded = true
             }
         }
@@ -435,6 +454,11 @@ struct EntryRow: View {
     let entry: Entry
     /// Same as the sheet's "No background" setting: icons are drawn directly, without circles.
     var noBackground = false
+    /// The sheet's currency; nil = the app currency.
+    var currencyCode: String? = nil
+    /// Foreign-currency sheets: what this entry is worth in the app currency (first in, first out).
+    var homeValue: Double? = nil
+    private func fmt(_ v: Double) -> String { Store.money(v, code: currencyCode ?? store.currencyCode) }
 
     /// Direct (no background) icons are drawn larger, like full-colour artwork in a list.
     private var iconSize: CGFloat { 28 }
@@ -458,11 +482,11 @@ struct EntryRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 14) {
-                Text(store.money(abs(entry.amount)))
+                Text(fmt(abs(entry.amount)))
                     .font(.title3.bold().monospacedDigit())
                     .foregroundStyle(entry.type == .expense ? Theme.negative : Theme.positive)
                     .lineLimit(1).minimumScaleFactor(0.7)
-                    .accessibilityLabel("\(entry.type.rawValue), \(store.money(abs(entry.amount)))")
+                    .accessibilityLabel("\(entry.type.rawValue), \(fmt(abs(entry.amount)))")
                     .frame(minWidth: 110, alignment: .leading)
                     .layoutPriority(1)
                 HStack(spacing: 8) {
@@ -536,7 +560,16 @@ struct EntryRow: View {
                 HStack(spacing: 4) {
                     Image(systemName: "banknote.fill")
                         .font(.system(size: 11)).frame(width: 13, height: 15)
-                    Text("Fee \(store.money(fee))").lineLimit(1)
+                    Text("Fee \(fmt(fee))").lineLimit(1)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let h = homeValue, abs(h) > 0.004 {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 11)).frame(width: 13, height: 15)
+                    Text("≈ " + store.money(abs(h))).lineLimit(1)
                 }
                 .font(.caption).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -573,7 +606,7 @@ struct ThirdPartySection: View {
     @Binding var linked: Set<UUID>
 
     private var candidates: [CostSheet] {
-        store.sheets.filter { !$0.isThirdParty && $0.id != excluding }
+        store.sheets.filter { !$0.isThirdParty && $0.id != excluding && !store.isForeign($0) }
     }
 
     var body: some View {
@@ -617,6 +650,8 @@ struct ThirdPartySection: View {
 struct InitialBalanceSection: View {
     @EnvironmentObject private var store: Store
     @Binding var text: String
+    /// The sheet's currency; nil = the app currency.
+    var code: String? = nil
 
     static func parse(_ t: String) -> (value: Double?, invalid: Bool) {
         guard !t.trimmed.isEmpty else { return (nil, false) }
@@ -634,7 +669,7 @@ struct InitialBalanceSection: View {
             HStack {
                 Text("Initial balance").foregroundStyle(.secondary)
                 Spacer()
-                Text(store.currencySymbol).foregroundStyle(.secondary)
+                Text(Store.currencySymbol(for: code ?? store.currencyCode)).foregroundStyle(.secondary)
                 TextField("0", text: $text)
                     .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
                     .autocorrectionDisabled().frame(maxWidth: 140)
@@ -645,5 +680,144 @@ struct InitialBalanceSection: View {
                  : "Optional. Money already in this sheet before any entry; it is added to the balance. Use a minus sign to start in the negative.")
         }
         .listRowBackground(Theme.card)
+    }
+}
+
+// MARK: - Sheet currency
+
+/// Picks another currency for a sheet (a prepaid wallet in rand, say). Changing it resets the "include in totals" choice.
+struct SheetCurrencySection: View {
+    @EnvironmentObject private var store: Store
+    @Binding var code: String?
+    @Binding var includeInTotals: Bool?
+    var locked = false
+
+    var body: some View {
+        if !locked {
+            Section {
+                NavigationLink {
+                    SheetCurrencyPickerView(selection: Binding(get: { code },
+                                                               set: { code = $0; includeInTotals = nil }))
+                } label: {
+                    LabeledContent("Currency",
+                                   value: code.map { Store.currencySymbol(for: $0) + " " + $0 } ?? "\(store.currencyCode) (app currency)")
+                }
+            } header: {
+                Text("Currency")
+            } footer: {
+                Text("A sheet can hold another currency, such as a prepaid wallet. Its entries stay in that currency; charts and totals convert them to \(store.currencyCode), first in, first out.")
+            }
+            .listRowBackground(Theme.card)
+        }
+    }
+}
+
+/// What the opening balance cost in the app currency, and whether the sheet counts in totals.
+struct SheetCurrencyDetailsSection: View {
+    @EnvironmentObject private var store: Store
+    let code: String?
+    @Binding var homeText: String
+    @Binding var includeInTotals: Bool?
+    let isThirdParty: Bool
+
+    private var foreign: Bool { !isThirdParty && code != nil && code != store.currencyCode }
+
+    static func parse(_ t: String) -> (value: Double?, invalid: Bool) {
+        guard !t.trimmed.isEmpty else { return (nil, false) }
+        guard let v = AmountMath.evaluate(t), v > 0 else { return (nil, true) }
+        return ((v * 100).rounded() / 100, false)
+    }
+
+    var body: some View {
+        if foreign {
+            Section {
+                HStack {
+                    Text("Opening balance worth").foregroundStyle(.secondary)
+                    Spacer()
+                    Text(store.currencySymbol).foregroundStyle(.secondary)
+                    TextField("Optional", text: $homeText)
+                        .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
+                        .autocorrectionDisabled().frame(maxWidth: 140)
+                }
+            } footer: {
+                Text(Self.parse(homeText).invalid
+                     ? "Check the calculation."
+                     : "What the opening balance cost in \(store.currencyCode). Optional: if empty it uses the rate of the first amount you move in.")
+            }
+            .listRowBackground(Theme.card)
+        }
+        if !isThirdParty {
+            Section {
+                Toggle("Include in totals", isOn: Binding(get: { includeInTotals ?? !foreign },
+                                                          set: { includeInTotals = $0 }))
+            } footer: {
+                Text(foreign
+                     ? "Off by default: money in another currency is not cash. The sheet keeps its own balance and still counts in charts when it is spent."
+                     : "When off, this sheet's balance is left out of the group and total balances.")
+            }
+            .listRowBackground(Theme.card)
+        }
+    }
+}
+
+struct SheetCurrencyPickerView: View {
+    @EnvironmentObject private var store: Store
+    @Environment(\.dismiss) private var dismiss
+    @Binding var selection: String?
+    @State private var query = ""
+
+    private struct Option: Identifiable {
+        let code: String
+        let name: String
+        var id: String { code }
+    }
+
+    private var options: [Option] {
+        let all = Locale.commonISOCurrencyCodes.filter { $0 != store.currencyCode }.map {
+            Option(code: $0, name: Locale.current.localizedString(forCurrencyCode: $0) ?? $0)
+        }.sorted { $0.code < $1.code }
+        let q = query.trimmed
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.code.localizedCaseInsensitiveContains(q) || $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Button { selection = nil; dismiss() } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(store.currencySymbol).font(.headline)
+                            Text("App currency (\(store.currencyCode))").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        if selection == nil { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .listRowBackground(Theme.card)
+            Section {
+                ForEach(options) { o in
+                    Button { selection = o.code; dismiss() } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(Store.currencySymbol(for: o.code) + " " + o.code).font(.headline)
+                                Text(o.name).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            Spacer(minLength: 8)
+                            if selection == o.code { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .listRowBackground(Theme.card)
+        }
+        .themedNav("Sheet Currency")
+        .searchable(text: $query, prompt: "Search currencies")
+        .scrollDismissesKeyboard(.interactively)
     }
 }
