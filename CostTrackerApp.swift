@@ -124,11 +124,18 @@ private struct DayPoint: Identifiable {
 
 struct OverviewView: View {
     @EnvironmentObject private var store: Store
+    /// Set for a single cost sheet's own overview; nil = the app-wide Overview.
+    var sheetID: UUID? = nil
     @State private var monthOffset = 0
     @State private var showSheetPicker = false
     @State private var selectedDay: SelectedDay?
     private let cal = Calendar.current
     private let purple = Color(hex: "B26EFF")
+
+    private var sheetsUsed: [CostSheet] {
+        if let id = sheetID { return store.sheets.filter { $0.id == id } }
+        return store.overviewSheets
+    }
 
     // MARK: Data
 
@@ -148,10 +155,10 @@ struct OverviewView: View {
         guard let end = cal.date(byAdding: .month, value: 1, to: start) else { return (spent, income) }
         let vals = store.valuations()   // foreign-currency sheets, valued first in, first out
         for s in list {
-            for e in s.entries where e.transferID == nil && e.transfer != "Loan" && !e.isStashMove && e.date >= start && e.date < end {
+            for e in s.entries where e.transferID == nil && !e.isStashMove && e.date >= start && e.date < end {
                 let d = cal.component(.day, from: e.date) - 1
                 guard d >= 0, d < n else { continue }
-                let amt = store.homeAmount(e, s.id, vals)
+                let amt = e.transfer == "Loan" ? 0 : store.homeAmount(e, s.id, vals)   // loan principal is not spending, its fee is
                 if amt > 0 { spent[d] += amt } else { income[d] += -amt }
                 let fee = store.homeFee(e, s.id, vals)
                 if fee > 0 { spent[d] += fee }
@@ -178,13 +185,13 @@ struct OverviewView: View {
     // MARK: Body
 
     var body: some View {
-        let data = totals(for: monthStart, sheets: store.overviewSheets)
+        let data = totals(for: monthStart, sheets: sheetsUsed)
         VStack(spacing: 0) {
-            PageHero(title: "Overview", subtitle: "Your spending at a glance")
+            if sheetID == nil { PageHero(title: "Overview", subtitle: "Your spending at a glance") }
             ScrollView {
                 VStack(spacing: 14) {
                     calendarCard(data.spent, data.income)
-                    graphCard(totals(for: monthStart, sheets: store.overviewSheets).spent)
+                    graphCard(totals(for: monthStart, sheets: sheetsUsed).spent)
                 }
                 .padding(16)
             }
@@ -192,7 +199,7 @@ struct OverviewView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.background.ignoresSafeArea())
         .sheet(isPresented: $showSheetPicker) { OverviewSheetPickerView() }
-        .sheet(item: $selectedDay) { DaySummaryView(day: $0.date) }
+        .sheet(item: $selectedDay) { DaySummaryView(day: $0.date, sheetID: sheetID) }
     }
 
     // MARK: Calendar
@@ -294,6 +301,7 @@ struct OverviewView: View {
                 .font(.system(size: 36, weight: .bold, design: .rounded).monospacedDigit())
                 .lineLimit(1).minimumScaleFactor(0.5)
 
+            if sheetID == nil {
             Button { showSheetPicker = true } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease.circle")
@@ -306,6 +314,7 @@ struct OverviewView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Choose sheets for the graph")
+            }
 
             Chart {
                 ForEach(avg) { p in
@@ -349,10 +358,9 @@ struct OverviewView: View {
             }
             .font(.subheadline).foregroundStyle(.secondary)
 
-            Divider()
-            Text("Cost Sheets").font(.headline)
-            let own = store.sheets.filter { !$0.isThirdParty }
-            if own.isEmpty {
+            if sheetID == nil { Divider(); Text("Cost Sheets").font(.headline) }
+            let own = sheetID == nil ? store.sheets.filter { !$0.isThirdParty } : []
+            if own.isEmpty && sheetID == nil {
                 Text("No cost sheets yet.").font(.subheadline).foregroundStyle(.secondary)
             }
             ForEach(own) { sheet in
@@ -383,7 +391,7 @@ struct OverviewView: View {
         var curves: [[Double]] = []
         for k in 1...3 {
             guard let s = cal.date(byAdding: .month, value: -k, to: monthStart) else { continue }
-            let t = totals(for: s, sheets: store.overviewSheets).spent
+            let t = totals(for: s, sheets: sheetsUsed).spent
             if t.contains(where: { $0 > 0 }) { curves.append(cumulative(t, upTo: t.count)) }
         }
         guard !curves.isEmpty, n > 0 else { return [] }
@@ -407,6 +415,7 @@ struct DaySummaryView: View {
     @EnvironmentObject private var store: Store
     @Environment(\.dismiss) private var dismiss
     let day: Date
+    var sheetID: UUID? = nil
     private let cal = Calendar.current
 
     private struct DayGroup: Identifiable {
@@ -421,10 +430,13 @@ struct DaySummaryView: View {
     }
 
     private func counted(_ e: Entry) -> Bool {
-        e.transferID == nil && e.transfer != "Loan" && !e.isStashMove
+        e.transferID == nil && !e.isStashMove && (e.transfer != "Loan" || (e.fee ?? 0) > 0)
     }
 
-    private var ownSheets: [CostSheet] { store.overviewSheets }
+    private var ownSheets: [CostSheet] {
+        if let id = sheetID { return store.sheets.filter { $0.id == id } }
+        return store.overviewSheets
+    }
 
     private var groups: [DayGroup] {
         let vals = store.valuations()
@@ -434,7 +446,7 @@ struct DaySummaryView: View {
             guard !es.isEmpty else { return nil }
             var spent = 0.0, income = 0.0
             for e in es {
-                let a = store.homeAmount(e, s.id, vals)
+                let a = e.transfer == "Loan" ? 0 : store.homeAmount(e, s.id, vals)
                 spent += max(a, 0) + store.homeFee(e, s.id, vals)
                 income += max(-a, 0)
             }
@@ -499,6 +511,22 @@ struct DaySummaryView: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Overview of one cost sheet
+
+struct SheetOverviewScreen: View {
+    @EnvironmentObject private var store: Store
+    @Environment(\.dismiss) private var dismiss
+    let sheetID: UUID
+
+    var body: some View {
+        NavigationStack {
+            OverviewView(sheetID: sheetID)
+                .themedNav(store.sheets.first { $0.id == sheetID }?.name ?? "Overview")
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
     }
 }
 

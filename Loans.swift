@@ -9,6 +9,7 @@ struct SheetHeroPager: View {
     let sheet: CostSheet
     let onAdd: () -> Void
     let onSettings: () -> Void
+    let onOverview: () -> Void
     @State private var page = 0
 
     var body: some View {
@@ -33,8 +34,12 @@ struct SheetHeroPager: View {
                 .tabViewStyle(.page(indexDisplayMode: .never))
 
                 HStack(alignment: .top) {
-                    Button { dismiss() } label: { HeroButtonLabel(icon: "chevron.left") }
-                        .accessibilityLabel("Back")
+                    VStack(spacing: 12) {
+                        Button { dismiss() } label: { HeroButtonLabel(icon: "chevron.left") }
+                            .accessibilityLabel("Back")
+                        Button(action: onOverview) { HeroButtonLabel(icon: "chart.xyaxis.line") }
+                            .accessibilityLabel("Sheet overview")
+                    }
                     Spacer()
                     VStack(spacing: 12) {
                         Button(action: onAdd) { HeroButtonLabel(icon: "plus") }
@@ -97,9 +102,12 @@ struct LoansView: View {
     @EnvironmentObject private var extras: ExtrasStore
     @Environment(\.dismiss) private var dismiss
     @State private var showAdd = false
+    @State private var selecting = false
+    @State private var picked: Set<UUID> = []
+    @State private var mergeMessage: String?
 
-    private var open: [Loan] { extras.loans.filter { $0.outstanding > 0.004 }.sorted { $0.date > $1.date } }
-    private var settled: [Loan] { extras.loans.filter { $0.outstanding <= 0.004 }.sorted { $0.date > $1.date } }
+    private var open: [Loan] { extras.loans.filter { !$0.isClosed }.sorted { $0.date > $1.date } }
+    private var settled: [Loan] { extras.loans.filter { $0.isClosed }.sorted { $0.date > $1.date } }
 
     var body: some View {
         NavigationStack {
@@ -117,46 +125,89 @@ struct LoansView: View {
                     Section { Text("No loans yet. Tap + to add one.").foregroundStyle(.secondary) }
                         .listRowBackground(Theme.card)
                 }
-                if !open.isEmpty { loanSection("Open", open) }
-                if !settled.isEmpty { loanSection("Settled", settled) }
+                if !open.isEmpty { loanSection("Open", open, selectable: true) }
+                if !settled.isEmpty { loanSection("Settled", settled, selectable: false) }
             }
             .navigationDestination(for: UUID.self) { LoanDetailView(loanID: $0) }
             .themedNav("Loans")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if open.count >= 2 {
+                        Button(selecting ? "Cancel" : "Merge") { selecting.toggle(); picked = [] }
+                    }
                     Button { showAdd = true } label: { Image(systemName: "plus") }
                         .disabled(store.sheets.filter { !$0.isThirdParty && !store.isForeign($0) }.isEmpty)
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                if selecting {
+                    Button { merge() } label: {
+                        Text(picked.count < 2 ? "Select two or more loans" : "Merge \(picked.count) loans")
+                            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large).tint(Theme.sheetTint)
+                    .disabled(picked.count < 2)
+                    .padding(.horizontal, 20).padding(.vertical, 8)
+                    .background(Theme.background)
+                }
+            }
             .sheet(isPresented: $showAdd) { AddLoanView() }
+            .alert("Can't merge", isPresented: Binding(get: { mergeMessage != nil }, set: { if !$0 { mergeMessage = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(mergeMessage ?? "") }
         }
     }
 
-    private func loanSection(_ title: String, _ loans: [Loan]) -> some View {
+    private func merge() {
+        if extras.mergeLoans(Array(picked), store: store) {
+            store.save(); extras.save()
+            picked = []; selecting = false
+        } else {
+            mergeMessage = "Only open loans with the same person, cost sheet and direction (lent or borrowed) can be merged."
+        }
+    }
+
+    private func loanSection(_ title: String, _ loans: [Loan], selectable: Bool) -> some View {
         Section(title) {
-            ForEach(loans) { l in
-                NavigationLink(value: l.id) {
-                    HStack(spacing: 12) {
-                        Image(systemName: l.lent ? "arrow.up.right" : "arrow.down.left")
-                            .font(.footnote.bold()).foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
-                            .background(Circle().fill(l.lent ? Theme.positive : Theme.negative))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(l.person).lineLimit(1)
-                            Text(store.sheets.first { $0.id == l.sheetID }?.name ?? "—")
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer(minLength: 8)
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(store.money(l.outstanding)).font(.subheadline.weight(.semibold).monospacedDigit())
-                            Text("of " + store.money(l.principal)).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
+            ForEach(loans) { l in loanRow(l, selectable: selectable) }
         }
         .listRowBackground(Theme.card)
+    }
+
+    @ViewBuilder
+    private func loanRow(_ l: Loan, selectable: Bool) -> some View {
+        let content = HStack(spacing: 12) {
+            Image(systemName: l.lent ? "arrow.up.right" : "arrow.down.left")
+                .font(.footnote.bold()).foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(l.lent ? Theme.positive : Theme.negative))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(l.person).lineLimit(1)
+                Text(store.sheets.first { $0.id == l.sheetID }?.name ?? "—")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(store.money(l.outstanding)).font(.subheadline.weight(.semibold).monospacedDigit())
+                Text("of " + store.money(l.principal)).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if selectable && selecting {
+            Button {
+                if picked.contains(l.id) { picked.remove(l.id) } else { picked.insert(l.id) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: picked.contains(l.id) ? "checkmark.circle.fill" : "circle")
+                        .font(.title3).foregroundStyle(picked.contains(l.id) ? Theme.sheetTint : Color.secondary)
+                    content
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink(value: l.id) { content }
+        }
     }
 }
 
@@ -208,9 +259,7 @@ struct AddLoanView: View {
                 Section {
                     HStack {
                         Text(store.currencySymbol).foregroundStyle(.secondary)
-                        TextField("Amount (you can type 20+5)", text: $amountText)
-                            .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
-                            .focused($focused)
+                        CalcField(placeholder: "Amount (you can type 20+5)", text: $amountText)
                     }
                     if AmountMath.hasOperator(amountText), let amount {
                         LabeledContent("Result", value: store.money(amount))
@@ -219,9 +268,7 @@ struct AddLoanView: View {
                         Text("Fee").foregroundStyle(.secondary)
                         Spacer()
                         Text(store.currencySymbol).foregroundStyle(.secondary)
-                        TextField("0", text: $feeText)
-                            .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
-                            .autocorrectionDisabled().frame(maxWidth: 120).focused($focused)
+                        CalcField(placeholder: "0", text: $feeText).frame(maxWidth: 120)
                     }
                     DateScroller(title: "Date", date: $date)
                     TextField("Note (optional)", text: $note, axis: .vertical).lineLimit(1...4)
@@ -289,20 +336,17 @@ struct LoanDetailView: View {
                 }
                 .listRowBackground(Theme.card)
 
-                if loan.outstanding > 0.004 {
+                if !loan.isClosed {
                     Section {
                         HStack {
                             Text(store.currencySymbol).foregroundStyle(.secondary)
-                            TextField("Repayment amount", text: $amountText)
-                                .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
+                            CalcField(placeholder: "Repayment amount", text: $amountText)
                         }
                         HStack {
                             Text("Fee").foregroundStyle(.secondary)
                             Spacer()
                             Text(store.currencySymbol).foregroundStyle(.secondary)
-                            TextField("0", text: $feeText)
-                                .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
-                                .autocorrectionDisabled().frame(maxWidth: 120)
+                            CalcField(placeholder: "0", text: $feeText).frame(maxWidth: 120)
                         }
                         DateScroller(title: "Date", date: $date)
                         Button("Record repayment") {
@@ -316,8 +360,9 @@ struct LoanDetailView: View {
                             extras.addRepayment(loan.id, amount: loan.outstanding, date: .now, store: store)
                             store.save(); extras.save()
                         }
+                        .disabled(loan.outstanding <= 0.004)
                     } header: { Text("Repayment") } footer: {
-                        Text("Adds \(loan.lent ? "an income" : "an expense") to the sheet. Anything above the outstanding amount is recorded as loan interest. A fee is kept as its own expense entry. When the loan is fully repaid, the original entry is removed.")
+                        Text("Adds \(loan.lent ? "an income" : "an expense") to the sheet. Anything above the outstanding amount is recorded as loan interest. The fee is kept on the first entry it creates. The loan stays open, even when overpaid, until you close it.")
                     }
                     .listRowBackground(Theme.card)
                 }
@@ -342,6 +387,18 @@ struct LoanDetailView: View {
                                 } label: { Label("Delete", systemImage: "trash") }
                             }
                         }
+                    }
+                    .listRowBackground(Theme.card)
+                }
+
+                if loan.entryID != nil {
+                    Section {
+                        Button(loan.isClosed ? "Reopen loan" : "Close loan") {
+                            extras.setClosed(loan.id, !loan.isClosed)
+                            store.save(); extras.save()
+                        }
+                    } footer: {
+                        Text("Loans stay open until you close them, even after being fully repaid or overpaid. Closed loans move to Settled.")
                     }
                     .listRowBackground(Theme.card)
                 }
@@ -540,8 +597,7 @@ struct StashDetailView: View {
                 Section {
                     HStack {
                         Text(store.currencySymbol).foregroundStyle(.secondary)
-                        TextField("Amount (you can type 5+5)", text: $depositText)
-                            .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
+                        CalcField(placeholder: "Amount (you can type 5+5)", text: $depositText)
                     }
                     DateScroller(title: "Date", date: $depositDate)
                     Button(stash.coins ? "Add coins" : "Deposit") {
@@ -560,8 +616,7 @@ struct StashDetailView: View {
                     Section {
                         HStack {
                             Text(store.currencySymbol).foregroundStyle(.secondary)
-                            TextField("Amount received (\(store.money(stash.held)) held)", text: $cashText)
-                                .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
+                            CalcField(placeholder: "Amount received (\(store.money(stash.held)) held)", text: $cashText)
                         }
                         DateScroller(title: "Date", date: $cashDate)
                         Button("Cash out") {

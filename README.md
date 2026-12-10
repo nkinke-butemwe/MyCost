@@ -15,3 +15,5 @@ CSV import/export: Settings → Data. Import maps CSV columns, cost sheets and c
 Home redesign: pink hero header with swipeable balances (total / per group), collapsible groups, full-width sheet cards with icons. Chart opens from the hero chart button (tabs removed). Dark and light mode both supported. Not compiled here; build in Xcode.
 
 Photo icons now have a crop screen and No background / Single color styles; sheet icons have a colour setting and a slightly larger glyph; dates in a sheet collapse. Files changed: Models, Store, Helpers, HomeView, SettingsView, SheetDetailView. Not compiled here; build in Xcode.
+
+Entry editor layout: Fee, Load preset and the third-party Account picker now sit in a second row of the existing icon bar, in the same style and column width as Category, Place, Photo and Time (Fee opens a small sheet with the calculator keys; Account is a menu). Tags moved below the description box, so the description is reached with far less scrolling. Files changed: EntryEditor. Not compiled here; build in Xcode.

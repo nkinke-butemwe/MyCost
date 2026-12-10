@@ -28,6 +28,10 @@ struct SheetDetailView: View {
     @State private var collapsedDays: Set<Date> = []
     @State private var scrollTarget: UUID?
     @State private var newDraftID: UUID?
+    @State private var showOverview = false
+    @State private var selecting = false
+    @State private var picked: Set<UUID> = []
+    @State private var showBatchMove = false
 
     init(sheetID: UUID, focusEntryID: UUID? = nil) {
         self.sheetID = sheetID
@@ -65,6 +69,34 @@ struct SheetDetailView: View {
         DispatchQueue.main.async { scrollTarget = id }
     }
 
+    private func selectBar(_ sheet: CostSheet) -> some View {
+        HStack(spacing: 10) {
+            if selecting {
+                Button(picked.count == sheet.entries.count ? "Clear" : "Select All") {
+                    picked = picked.count == sheet.entries.count ? [] : Set(sheet.entries.map(\.id))
+                }
+                .lineLimit(1).fixedSize()
+                Text("\(picked.count) selected").font(.footnote).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                Spacer(minLength: 4)
+                Button { showBatchMove = true } label: {
+                    Label("Move", systemImage: "arrow.right.square").lineLimit(1).fixedSize()
+                }
+                .buttonStyle(.borderedProminent).controlSize(.small).tint(Color(hex: "F59E0B"))
+                .layoutPriority(1)
+                .disabled(picked.isEmpty)
+                Button("Done") { selecting = false; picked = [] }
+                    .lineLimit(1).fixedSize()
+            } else {
+                Spacer()
+                Button { selecting = true } label: { Label("Select", systemImage: "checkmark.circle") }
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(Theme.background)
+    }
+
     private func content(_ sheet: CostSheet) -> some View {
         let grouped = Dictionary(grouping: sheet.entries) { Calendar.current.startOfDay(for: $0.date) }
         let days = grouped.keys.sorted(by: >)
@@ -72,7 +104,9 @@ struct SheetDetailView: View {
         return VStack(spacing: 0) {
             SheetHeroPager(sheet: sheet,
                            onAdd: { draft = EntryDraft(entry: Entry(amount: 0), isNew: true) },
-                           onSettings: { showSettings = true })
+                           onSettings: { showSettings = true },
+                           onOverview: { showOverview = true })
+            if !sheet.entries.isEmpty { selectBar(sheet) }
             ScrollViewReader { proxy in
             List {
                 if days.isEmpty {
@@ -91,9 +125,20 @@ struct SheetDetailView: View {
                     Section {
                         if !isCollapsed {
                             ForEach(entries) { entry in
-                                Button { draft = EntryDraft(entry: entry, isNew: false) } label: {
-                                    EntryRow(entry: entry, noBackground: sheet.iconNoBackground == true,
-                                             currencyCode: store.currency(of: sheet), homeValue: valuation?.amount[entry.id])
+                                Button {
+                                    if selecting {
+                                        if picked.contains(entry.id) { picked.remove(entry.id) } else { picked.insert(entry.id) }
+                                    } else { draft = EntryDraft(entry: entry, isNew: false) }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        if selecting {
+                                            Image(systemName: picked.contains(entry.id) ? "checkmark.circle.fill" : "circle")
+                                                .font(.title3)
+                                                .foregroundStyle(picked.contains(entry.id) ? Theme.sheetTint : Color.secondary)
+                                        }
+                                        EntryRow(entry: entry, noBackground: sheet.iconNoBackground == true,
+                                                 currencyCode: store.currency(of: sheet), homeValue: valuation?.amount[entry.id])
+                                    }
                                 }
                                 .buttonStyle(.plain)
                                 .id(entry.id)
@@ -152,6 +197,10 @@ struct SheetDetailView: View {
         .sheet(item: $draft, onDismiss: focusNewEntry) { EntryEditorView(sheetID: sheetID, draft: $0) }
         .sheet(item: $moveRequest) { MoveEntryView(sheetID: sheetID, entryID: $0.id) }
         .sheet(isPresented: $showSettings) { SheetSettingsView(sheetID: sheetID) }
+        .sheet(isPresented: $showOverview) { SheetOverviewScreen(sheetID: sheetID) }
+        .sheet(isPresented: $showBatchMove) {
+            BatchMoveView(sheetID: sheetID, entryIDs: picked) { selecting = false; picked = [] }
+        }
     }
 }
 
@@ -259,6 +308,72 @@ private struct TieReorder: ViewModifier {
 }
 
 struct MoveRequest: Identifiable { let id: UUID }
+
+/// Moves several selected entries at once. Only sheets that can receive every movable entry are listed;
+/// transfers and entries made by loans or savings pots stay where they are.
+struct BatchMoveView: View {
+    @EnvironmentObject private var store: Store
+    @EnvironmentObject private var extras: ExtrasStore
+    @Environment(\.dismiss) private var dismiss
+    let sheetID: UUID
+    let entryIDs: Set<UUID>
+    let onMoved: () -> Void
+
+    private var movable: [Entry] {
+        (store.sheets.first { $0.id == sheetID }?.entries ?? [])
+            .filter { entryIDs.contains($0.id) && $0.transferID == nil && !extras.isTied($0) }
+    }
+    private var options: [CostSheet] {
+        guard let first = movable.first else { return [] }
+        var opts = store.moveDestinations(for: first, from: sheetID)
+        for e in movable.dropFirst() {
+            let ids = Set(store.moveDestinations(for: e, from: sheetID).map(\.id))
+            opts = opts.filter { ids.contains($0.id) }
+        }
+        return opts
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if options.isEmpty {
+                        Text("No sheet can receive all of these entries.").foregroundStyle(.secondary)
+                    }
+                    ForEach(options) { s in
+                        Button {
+                            for e in movable { store.moveEntry(e.id, from: sheetID, to: s.id) }
+                            store.save()
+                            onMoved()
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(s.name)
+                                    if s.isThirdParty { Text("Third-party").font(.caption).foregroundStyle(.secondary) }
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } header: {
+                    Text("Move \(movable.count) \(movable.count == 1 ? "entry" : "entries") to")
+                } footer: {
+                    let skipped = entryIDs.count - movable.count
+                    Text(skipped > 0 ? "\(skipped) selected \(skipped == 1 ? "entry is" : "entries are") tied to a transfer, loan or savings pot and stay in this sheet."
+                         : "Entries keep their date, category, place and fee.")
+                }
+                .listRowBackground(Theme.card)
+            }
+            .themedNav("Move Entries")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
 
 /// Picks the sheet an entry moves to (only sheets the rules allow are listed).
 struct MoveEntryView: View {

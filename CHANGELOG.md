@@ -6,6 +6,27 @@ using the sections Added / Changed / Fixed / Removed.
 
 ## [Unreleased]
 
+### Batch select bar layout
+- **Fixed**: on narrower screens the **Move** button in the Select bar wrapped its label onto two lines ("Mov / e"). The buttons now stay on one line (Select All, Done and Move no longer wrap), the "N selected" text shrinks first when space is tight, and spacing and side padding are slightly smaller.
+- Files changed: SheetDetailView, CHANGELOG. Not compiled here; build in Xcode.
+
+### Loan merging, manual closure, loan fees, sheet overviews, batch move, group order, calculator keypad
+- **Loan merging**: Loans → **Merge**, tick two or more open loans with the same person, cost sheet and direction, then Merge. The result takes the date of the latest loan, the principals and fees added together, and all repayments. One loan entry remains in the sheet (older fee-charge rows are folded into its fee).
+- **Loan closure**: loans no longer close or remove their entries by themselves, not even when fully repaid or overpaid. Anything above what is outstanding (or any payment after it is repaid) is recorded as loan interest. Use **Close loan** / **Reopen loan** in the loan screen; closed loans are listed under Settled and stop counting in "Owed to you / You owe". Closing keeps the entries in the sheet. Older settled loans stay settled.
+- **Loan fees**: the fee typed on a new loan is stored on the loan entry itself (the Fee feature), not as a separate row. A fee typed on a repayment is stored on the first entry that repayment creates (the repayment, or the interest entry when there is no repayment part), never on both. Loan entries still do not count as spending, but their fee does (Overview, day summary, widget).
+- **Sheet overview**: new chart button in a cost sheet's header opens the Overview calendar, day summaries and month graph for that sheet alone.
+- **Batch select and move**: **Select** above a sheet's entries; tick entries (or Select All), then **Move** to another sheet. Only sheets that can receive every entry are offered; transfers and loan or savings entries stay.
+- **Category groups order**: Settings → Categories → the arrows button lets you drag the groups into your own order, used by the category picker (`categoryGroupOrder`, backward compatible).
+- **Calculator keypad**: amounts no longer open Apple's keyboard. The entry amount opens a keypad panel at the bottom (digits, . + − × ÷ ( ) =, delete, Done); Fee, loan amounts and fees, repayments, transfer amount, fee and received, and savings put in/cash out use the same keypad. Initial balance, Worth in and Budget still use the system keyboard.
+- Files changed: Helpers, Extras, Loans, CostTrackerApp, SheetDetailView, EntryEditor, HomeView, SettingsView, Store, CHANGELOG (no new files). Not compiled here; build in Xcode.
+
+### Home Screen and Lock Screen widget
+- **New widget** (small, medium and lock-screen rectangular): total balance and "Spent in <month>". The medium size also lists up to four sheet balances. It uses the ribbon colour and the same amount text as the app (K for ZMW, and so on).
+- **How it works**: the app writes a small summary file (`widget.json`) into an App Group folder whenever data is saved, and asks WidgetKit to reload only when the summary actually changed. The widget reads that file; it never touches `costtracker.json`, photos or icons. Monthly spending follows the Overview rules (graph sheets, no transfers, loan principal or savings moves; fees count).
+- **Required one-time project setup** (see the guide): add a Widget Extension target named `MyCostWidget`, add the **App Groups** capability to both targets with the same group, set that group name in `WidgetSnapshot.groupID`, and tick `WidgetShared.swift` for both targets.
+- Backup, CSV and stored data are unchanged.
+- Files: new `WidgetShared.swift` (both targets), `StoreWidget.swift` (app), `MyCostWidget/MyCostWidget.swift` (widget target); changed `Store.swift` (`save()` calls `writeWidgetSnapshot()`), CHANGELOG. Not compiled here; build in Xcode.
+
 ### Foreign-currency cost sheets (first in, first out)
 - **Currency per sheet**: New Cost Sheet and Sheet Settings have a **Currency** row (default: the app currency). Pick another one (for example ZAR for a PSN wallet) and the sheet shows its amounts, entries, day totals and balance in that currency. Flow: choose the currency, then the **Initial balance**, then **Opening balance worth** (what it cost in the app currency; optional, and it can be changed later). If left empty, the opening balance takes the rate of the first amount moved in. (`currencyCode`, `initialHomeValue` on a sheet, backward compatible.)
 - **Include in totals** switch on every sheet. Off by default for foreign-currency sheets (the money is not cash), on for the others. A sheet that is off keeps its own balance but is left out of group and total balances. Changing a sheet's currency resets the switch to its default. (`includeInTotals`.) Spending in such a sheet still counts in the Chart, Overview and day summary, because those follow the sheet selection, not this switch.

@@ -32,6 +32,8 @@ struct EntryEditorView: View {
     @State private var transferMode = false
     @State private var transferTarget: UUID?
     @State private var noteRefresh = UUID()
+    @State private var showFee = false
+    @State private var showPad = false
     @FocusState private var focus: Field?
     private enum Field { case amount, note, fee, tag }
 
@@ -139,23 +141,6 @@ struct EntryEditorView: View {
                 amountBand
                 iconBar
                 Form {
-                    if showsFee {
-                        Section {
-                            HStack {
-                                Text("Fee").foregroundStyle(.secondary)
-                                Spacer()
-                                Text(sheetSymbol).foregroundStyle(.secondary)
-                                TextField("0", text: $feeText)
-                                    .keyboardType(.numbersAndPunctuation)
-                                    .multilineTextAlignment(.trailing)
-                                    .focused($focus, equals: .fee)
-                                    .autocorrectionDisabled()
-                                    .frame(maxWidth: 120)
-                                    .onChange(of: feeText) { _, _ in if focus == .fee { feeTouched = true } }
-                            }
-                        } footer: { Text(feeFooter) }
-                        .listRowBackground(Theme.card)
-                    }
                     if showsHome {
                         Section {
                             HStack {
@@ -186,19 +171,6 @@ struct EntryEditorView: View {
                         }
                         .listRowBackground(Theme.card)
                     }
-                    if canUsePresets {
-                        Section {
-                            Button { focus = nil; showPresets = true } label: {
-                                Label("Load preset", systemImage: "square.stack.3d.up")
-                            }
-                            .disabled(extras.presets.isEmpty)
-                        } footer: {
-                            Text(extras.presets.isEmpty
-                                 ? "Tick Save as preset below to build your list."
-                                 : "Fills the form with a preset and today's date. Nothing is saved until you tap Save.")
-                        }
-                        .listRowBackground(Theme.card)
-                    }
                     if let o = splitOf {
                         Section {
                             if let r = splitRemaining, r > 0 {
@@ -208,19 +180,6 @@ struct EntryEditorView: View {
                             }
                         }
                         .foregroundStyle(.secondary)
-                        .listRowBackground(Theme.card)
-                    }
-                    if thirdPartySheet != nil {
-                        Section {
-                            Picker("Account", selection: $entry.fundingSheetID) {
-                                Text("Select account").tag(UUID?.none)
-                                ForEach(fundingOptions) { Text($0.name).tag(Optional($0.id)) }
-                            }
-                        } header: {
-                            Text(entryType == .income ? "Funded to" : "Funded from")
-                        } footer: {
-                            Text("This amount is wired to the chosen sheet's balance. The entry itself only appears in this sheet.")
-                        }
                         .listRowBackground(Theme.card)
                     }
                     if let data = entry.photoData, let image = UIImage(data: data) {
@@ -237,6 +196,13 @@ struct EntryEditorView: View {
                         }
                         .listRowBackground(Theme.card)
                     }
+                    Section {
+                        TextField("Description", text: $entry.note, axis: .vertical)
+                            .lineLimit(6...14)
+                            .focused($focus, equals: .note)
+                            .id(noteRefresh)
+                    }
+                    .listRowBackground(Theme.card)
                     Section {
                         if !tags.isEmpty {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 8, alignment: .leading)],
@@ -287,13 +253,6 @@ struct EntryEditorView: View {
                         Text("Add as many as you like; separate several with commas.")
                     }
                     .listRowBackground(Theme.card)
-                    Section {
-                        TextField("Description", text: $entry.note, axis: .vertical)
-                            .lineLimit(6...14)
-                            .focused($focus, equals: .note)
-                            .id(noteRefresh)
-                    }
-                    .listRowBackground(Theme.card)
                     if canUsePresets {
                         Section {
                             Toggle("Save as preset", isOn: $saveAsPreset)
@@ -305,6 +264,10 @@ struct EntryEditorView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 if showDate { datePanel }
+                if showPad {
+                    CalcKeypad(text: $amountText) { withAnimation { showPad = false } }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
             .navigationBarTitleDisplayMode(.inline)
             .themedBar(ribbon)
@@ -333,12 +296,7 @@ struct EntryEditorView: View {
                                    || (transferMode && transferTarget == nil))
                 }
                 ToolbarItemGroup(placement: .keyboard) {
-                    if focus == .amount || focus == .fee {
-                        ForEach(["+", "−", "×", "÷", "(", ")"], id: \.self) { op in
-                            Button(op) { if focus == .fee { feeText += op } else { amountText += op } }
-                                .font(.title3.weight(.semibold))
-                        }
-                    }
+                    
                     Spacer()
                     Button("Done") { focus = nil }
                 }
@@ -349,8 +307,10 @@ struct EntryEditorView: View {
                                     allowsTransfer: canTransfer, transfer: $transferMode)
             }
             .sheet(isPresented: $showPresets) { PresetPickerView { load($0) } }
+            .sheet(isPresented: $showFee) { FeeSheet(text: $feeText, footer: feeFooter, symbol: sheetSymbol) }
+            .onChange(of: feeText) { _, _ in if showFee { feeTouched = true } }
             .task(id: photo) { await loadPhoto() }
-            .onAppear { if isNew && !prefilled { focus = .amount } }
+            .onAppear { if isNew && !prefilled { showPad = true } }
             .onChange(of: entry.place) { _, p in
                 prefillFee(p)
                 entry.address = store.address(forPlace: p)
@@ -358,7 +318,7 @@ struct EntryEditorView: View {
             .onChange(of: transferMode) { _, on in
                 if on && transferTarget == nil { transferTarget = transferOptions.first?.id }
             }
-            .onChange(of: focus) { _, f in if f != nil { withAnimation { showDate = false } } }
+            .onChange(of: focus) { _, f in if f != nil { withAnimation { showDate = false; showPad = false } } }
         }
     }
 
@@ -370,15 +330,11 @@ struct EntryEditorView: View {
                 Text(sheetSymbol)
                     .font(.system(size: 26, weight: .semibold, design: .rounded))
                     .opacity(0.85)
-                TextField("", text: $amountText,
-                          prompt: Text("0").foregroundStyle(Color.white.opacity(0.5)))
+                Text(amountText.isEmpty ? "0" : amountText)
                     .font(.system(size: 44, weight: .medium, design: .rounded).monospacedDigit())
-                    .keyboardType(.numbersAndPunctuation)
-                    .multilineTextAlignment(.leading)
-                    .focused($focus, equals: .amount)
-                    .autocorrectionDisabled()
-                    .minimumScaleFactor(0.5)
-                    .tint(.white)
+                    .opacity(amountText.isEmpty ? 0.5 : 1)
+                    .lineLimit(1).minimumScaleFactor(0.5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 24)
             if AmountMath.hasOperator(amountText) {
@@ -396,12 +352,62 @@ struct EntryEditorView: View {
         .padding(.bottom, 8)
         .background(ribbon.ignoresSafeArea(edges: .top))
         .contentShape(Rectangle())
-        .onTapGesture { focus = .amount }
+        .onTapGesture { focus = nil; withAnimation { showPad = true; showDate = false } }
     }
 
     // MARK: Icon bar: category, place, photo, time
 
+    private var hasExtraRow: Bool { showsFee || canUsePresets || thirdPartySheet != nil }
+
     private var iconBar: some View {
+        VStack(spacing: 0) {
+            topBarRow
+            if hasExtraRow {
+                Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1)
+                extraBarRow
+            }
+        }
+        .background(Theme.card)
+    }
+
+    /// Fee, preset and account share the icon bar's look, in a second row with the same column width.
+    private var extraBarRow: some View {
+        let items = [showsFee, canUsePresets, thirdPartySheet != nil].filter { $0 }.count
+        return HStack(spacing: 0) {
+            if showsFee {
+                barButton(label: feeInvalid ? "Check fee" : (parsedFee.map { money($0) } ?? "Fee")) {
+                    Image(systemName: "banknote.fill").font(.title2)
+                } action: { focus = nil; showFee = true }
+                if items > 1 { divider }
+            }
+            if canUsePresets {
+                barButton(label: presetID != nil ? "Preset loaded" : "Preset") {
+                    Image(systemName: "square.stack.3d.up.fill").font(.title2)
+                } action: { focus = nil; showPresets = true }
+                .disabled(extras.presets.isEmpty)
+                .opacity(extras.presets.isEmpty ? 0.45 : 1)
+                if thirdPartySheet != nil { divider }
+            }
+            if thirdPartySheet != nil {
+                Menu {
+                    Picker("Account", selection: $entry.fundingSheetID) {
+                        Text("Select account").tag(UUID?.none)
+                        ForEach(fundingOptions) { Text($0.name).tag(Optional($0.id)) }
+                    }
+                } label: {
+                    barLabel(label: store.sheets.first { $0.id == entry.fundingSheetID }?.name ?? "Select account") {
+                        Image(systemName: "arrow.left.arrow.right.circle.fill").font(.title2)
+                    }
+                }
+            }
+            ForEach(0..<max(0, 4 - items), id: \.self) { _ in
+                Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(height: 74)
+    }
+
+    private var topBarRow: some View {
         HStack(spacing: 0) {
             barButton(label: transferMode ? "Transfer" : (category?.name ?? "Category")) {
                 if transferMode { Image(systemName: "arrow.left.arrow.right.circle.fill").font(.title2) }
@@ -427,11 +433,10 @@ struct EntryEditorView: View {
             divider
             barButton(label: timeLabel) {
                 Image(systemName: "clock.fill").font(.title2)
-            } action: { focus = nil; withAnimation { showDate.toggle() } }
+            } action: { focus = nil; withAnimation { showDate.toggle(); if showDate { showPad = false } } }
             .background(showDate ? Color.primary.opacity(0.08) : Color.clear)
         }
         .frame(height: 74)
-        .background(Theme.card)
     }
 
     /// Inline date and time scroller (wheels), shown at the bottom instead of a separate screen.
@@ -974,5 +979,38 @@ struct PresetPickerView: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Tiles and fee sheet
+
+private struct FeeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var text: String
+    let footer: String
+    let symbol: String
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Fee").foregroundStyle(.secondary)
+                        Spacer()
+                        Text(symbol + " " + (text.isEmpty ? "0" : text))
+                            .font(.system(size: 30, weight: .medium, design: .rounded).monospacedDigit())
+                            .foregroundStyle(text.isEmpty ? Color.secondary : Color.primary)
+                            .lineLimit(1).minimumScaleFactor(0.4)
+                    }
+                    Text(footer).font(.footnote).foregroundStyle(.secondary)
+                }
+                .padding(20)
+                Spacer(minLength: 0)
+                CalcKeypad(text: $text) { dismiss() }
+            }
+            .themedNav("Fee")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .presentationDetents([.height(470)])
     }
 }

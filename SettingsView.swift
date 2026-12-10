@@ -309,6 +309,11 @@ struct CategoriesView: View {
         .searchable(text: $query, prompt: "Search categories")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
+                NavigationLink { CategoryGroupOrderView() } label: { Image(systemName: "arrow.up.arrow.down") }
+                    .disabled(store.categoryGroupNames.count < 2)
+                    .accessibilityLabel("Reorder category groups")
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     draft = CategoryDraft(
                         category: Category(name: "", iconID: store.icons.first?.id, colorHex: "3B82F6"),
@@ -1408,5 +1413,36 @@ struct BackupSection: View {
             Text("A full backup (sheets, entries, photos, categories, icons, places, budget, loans, presets, savings, settings) is saved about every hour while the app is open, and when you leave it, as MyCost Backup.json in Files > On My iPhone > MyCost. Restore it in any copy of MyCost for an identical app.")
         }
         .listRowBackground(Theme.card)
+    }
+}
+
+// MARK: - Category group order
+
+/// Drag to choose the order of the category groups (used by the category picker).
+struct CategoryGroupOrderView: View {
+    @EnvironmentObject private var store: Store
+    @State private var names: [String] = []
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(names, id: \.self) { n in
+                    HStack {
+                        Image(systemName: "folder").foregroundStyle(.tint)
+                        Text(n).lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text("\(store.categories.filter { ($0.groupName ?? "").trimmed.compare(n, options: .caseInsensitive) == .orderedSame }.count)")
+                            .foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+                .onMove { names.move(fromOffsets: $0, toOffset: $1); store.categoryGroupOrder = names }
+            } footer: {
+                Text("Drag to reorder. This is the order of the groups in the category picker.")
+            }
+            .listRowBackground(Theme.card)
+        }
+        .environment(\.editMode, .constant(.active))
+        .themedNav("Group Order")
+        .onAppear { names = store.categoryGroupNames }
     }
 }

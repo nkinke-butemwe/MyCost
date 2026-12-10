@@ -277,3 +277,105 @@ struct DateScroller: View {
         }
     }
 }
+
+// MARK: - Calculator keypad (numbers and operators, replaces the system keyboard for amounts)
+
+struct CalcKeypad: View {
+    @Binding var text: String
+    var onDone: () -> Void
+    private let rows: [[String]] = [["(", ")", "÷", "⌫"], ["7", "8", "9", "×"], ["4", "5", "6", "−"],
+                                    ["1", "2", "3", "+"], [".", "0", "=", "Done"]]
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ForEach(rows, id: \.self) { row in
+                HStack(spacing: 8) {
+                    ForEach(row, id: \.self) { key in keyButton(key) }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity)
+        .background(Theme.card)
+    }
+
+    private func keyButton(_ k: String) -> some View {
+        let isOp = ["÷", "×", "−", "+", "(", ")", "⌫"].contains(k)
+        let fill: Color = k == "Done" ? Theme.sheetTint : (isOp ? Color(.tertiarySystemFill) : Color(.secondarySystemFill))
+        return Button { tap(k) } label: {
+            Group {
+                if k == "⌫" { Image(systemName: "delete.left") } else { Text(k) }
+            }
+            .font(.title2.weight(.medium))
+            .foregroundStyle(k == "Done" ? Color.white : Color.primary)
+            .frame(maxWidth: .infinity).frame(height: 48)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(fill))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(k == "⌫" ? "Delete" : k)
+    }
+
+    private func tap(_ k: String) {
+        switch k {
+        case "⌫": if !text.isEmpty { text.removeLast() }
+        case "Done": onDone()
+        case "=":
+            if let v = AmountMath.evaluate(text) {
+                text = ((v * 100).rounded() / 100).formatted(.number.grouping(.never).precision(.fractionLength(0...2)))
+            }
+        default: text += k
+        }
+    }
+}
+
+/// An amount row for Forms: shows the text, and opens the calculator keypad instead of the system keyboard.
+struct CalcField: View {
+    let placeholder: String
+    @Binding var text: String
+    @State private var open = false
+
+    var body: some View {
+        Button {
+            UIApplication.shared.endEditing()
+            open = true
+        } label: {
+            Text(text.isEmpty ? placeholder : text)
+                .foregroundStyle(text.isEmpty ? Color.secondary : Color.primary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sheet(isPresented: $open) { CalcSheet(text: $text, placeholder: placeholder) }
+    }
+}
+
+struct CalcSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var text: String
+    let placeholder: String
+
+    private var result: String {
+        guard AmountMath.hasOperator(text), let v = AmountMath.evaluate(text) else { return "" }
+        return "= " + v.formatted(.number.precision(.fractionLength(0...2)))
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text(text.isEmpty ? placeholder : text)
+                .font(.system(size: 34, weight: .medium, design: .rounded).monospacedDigit())
+                .foregroundStyle(text.isEmpty ? Color.secondary : Color.primary)
+                .lineLimit(1).minimumScaleFactor(0.4)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.horizontal, 20).padding(.top, 24)
+            Text(result).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.horizontal, 20).frame(height: 20)
+            Spacer(minLength: 0)
+            CalcKeypad(text: $text) { dismiss() }
+        }
+        .background(Theme.background.ignoresSafeArea())
+        .presentationDetents([.height(420)])
+    }
+}

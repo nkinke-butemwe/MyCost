@@ -31,6 +31,9 @@ struct Loan: Identifiable, Codable, Hashable {
     /// Transaction charge paid when the loan was made, kept as its own expense entry.
     var fee: Double?
     var feeEntryID: UUID?
+    /// Closed by the user. Loans never close by themselves, not even when overpaid. Older settled loans have no entry left.
+    var closed: Bool?
+    var isClosed: Bool { closed == true || entryID == nil }
     var repaid: Double { repayments.reduce(0) { $0 + $1.amount } }
     var outstanding: Double { max(0, principal - repaid) }
     var interest: Double { repayments.reduce(0) { $0 + ($1.interest ?? 0) } }
@@ -82,23 +85,24 @@ final class ExtrasStore: ObservableObject {
 
     /// Total still owed TO this sheet by other people.
     func owedToSheet(_ id: UUID) -> Double {
-        loans.filter { $0.sheetID == id && $0.lent }.reduce(0) { $0 + $1.outstanding }
+        loans.filter { $0.sheetID == id && $0.lent && !$0.isClosed }.reduce(0) { $0 + $1.outstanding }
     }
     /// Total this sheet still owes to other people.
     func owedBySheet(_ id: UUID) -> Double {
-        loans.filter { $0.sheetID == id && !$0.lent }.reduce(0) { $0 + $1.outstanding }
+        loans.filter { $0.sheetID == id && !$0.lent && !$0.isClosed }.reduce(0) { $0 + $1.outstanding }
     }
     func openLoanCount(_ id: UUID) -> Int {
-        loans.filter { $0.sheetID == id && $0.outstanding > 0.004 }.count
+        loans.filter { $0.sheetID == id && !$0.isClosed }.count
     }
-    var totalOwedToYou: Double { loans.filter(\.lent).reduce(0) { $0 + $1.outstanding } }
-    var totalYouOwe: Double { loans.filter { !$0.lent }.reduce(0) { $0 + $1.outstanding } }
+    var totalOwedToYou: Double { loans.filter { $0.lent && !$0.isClosed }.reduce(0) { $0 + $1.outstanding } }
+    var totalYouOwe: Double { loans.filter { !$0.lent && !$0.isClosed }.reduce(0) { $0 + $1.outstanding } }
 
     private static func principalEntry(_ loan: Loan) -> Entry {
         var e = Entry(amount: loan.lent ? loan.principal : -loan.principal)
         if let id = loan.entryID { e.id = id }
         e.date = loan.date
         e.note = (loan.lent ? "Loan to " : "Loan from ") + loan.person + (loan.note.isEmpty ? "" : " · " + loan.note)
+        if loan.feeEntryID == nil, let f = loan.fee, f > 0 { e.fee = f }   // the fee lives on the loan entry itself
         e.transfer = "Loan"
         return e
     }
@@ -116,62 +120,96 @@ final class ExtrasStore: ObservableObject {
         if let id = r.entryID { e.id = id }
         e.date = r.date
         e.note = (loan.lent ? "Repayment from " : "Repayment to ") + loan.person
+        if r.feeEntryID == nil, let f = r.fee, f > 0 { e.fee = f }
         e.transfer = "Loan"
         return e
     }
 
     /// Lending is money out of the sheet (expense); borrowing is money in (income).
+    /// The fee is kept on the loan entry itself (the fee feature), not as a separate row.
     func addLoan(_ loan: Loan, store: Store) {
         var l = loan
+        l.feeEntryID = nil
         let e = Self.principalEntry(l)
         l.entryID = e.id
         store.upsertEntry(e, in: loan.sheetID)
-        if let f = l.fee, f > 0 {
-            let c = Self.chargeEntry(f, date: l.date, note: (l.lent ? "Loan to " : "Loan from ") + l.person, store: store)
-            l.feeEntryID = c.id
-            store.upsertEntry(c, in: loan.sheetID)
-        }
         loans.append(l)
     }
 
-    /// A repayment moves money the other way. Up to the outstanding amount it repays the loan;
-    /// anything above that is recorded as loan interest. When the loan is fully repaid the original
-    /// entry and the repayment entries are removed from the sheet (they cancel out); only interest stays.
+    /// A repayment moves money the other way. Up to the outstanding amount it repays the loan; anything above
+    /// (or any payment once nothing is outstanding) is recorded as loan interest. The fee goes on the first
+    /// of the entries made (the repayment, or the interest when there is no repayment part), never on both.
+    /// The loan stays open: it is only closed by the user.
     func addRepayment(_ loanID: UUID, amount: Double, date: Date, fee: Double? = nil, store: Store) {
-        guard let i = loans.firstIndex(where: { $0.id == loanID }) else { return }
+        guard amount > 0, let i = loans.firstIndex(where: { $0.id == loanID }) else { return }
         let loan = loans[i]
         let pay = min(amount, loan.outstanding)
-        guard pay > 0 else { return }
         let extra = ((amount - pay) * 100).rounded() / 100
         var r = Repayment(amount: pay, date: date)
-        let pe = Self.repaymentEntry(loan, r)
-        r.entryID = pe.id
-        store.upsertEntry(pe, in: loan.sheetID)
+        var feeLeft: Double? = (fee ?? 0) > 0 ? fee : nil
+        if pay > 0.004 {
+            var pe = Self.repaymentEntry(loan, r)
+            pe.fee = feeLeft
+            if feeLeft != nil { r.fee = feeLeft; feeLeft = nil }
+            r.entryID = pe.id
+            store.upsertEntry(pe, in: loan.sheetID)
+        } else {
+            r.amount = 0
+        }
         if extra > 0.004 {
             var ie = Entry(amount: loan.lent ? -extra : extra)
             ie.date = date
             ie.note = (loan.lent ? "Interest from " : "Interest to ") + loan.person
             ie.transfer = "Loan interest"
+            ie.fee = feeLeft
+            if feeLeft != nil { r.fee = feeLeft; feeLeft = nil }
             store.upsertEntry(ie, in: loan.sheetID)
             r.interest = extra
             r.interestEntryID = ie.id
         }
-        if let fee, fee > 0 {
-            let c = Self.chargeEntry(fee, date: date, note: (loan.lent ? "Repayment from " : "Repayment to ") + loan.person, store: store)
-            r.fee = fee
-            r.feeEntryID = c.id
-            store.upsertEntry(c, in: loan.sheetID)
-        }
+        guard r.entryID != nil || r.interestEntryID != nil else { return }
         loans[i].repayments.append(r)
-        if loans[i].outstanding <= 0.004 { settle(i, store: store) }
     }
 
-    /// Removes the original loan entry and the repayment entries; their net effect on the balance is zero.
-    private func settle(_ i: Int, store: Store) {
-        let ids = [loans[i].entryID].compactMap { $0 } + loans[i].repayments.compactMap(\.entryID)
-        store.deleteEntries(ids, in: loans[i].sheetID)
-        loans[i].entryID = nil
-        for j in loans[i].repayments.indices { loans[i].repayments[j].entryID = nil }
+    func setClosed(_ id: UUID, _ closed: Bool) {
+        if let i = loans.firstIndex(where: { $0.id == id }) { loans[i].closed = closed ? true : nil }
+    }
+
+    /// Loan, interest, fee and savings entries are tied to other records and cannot be moved by hand.
+    func isTied(_ e: Entry) -> Bool {
+        let inLoan = loans.contains { l in
+            l.entryID == e.id || l.feeEntryID == e.id
+                || l.repayments.contains { $0.entryID == e.id || $0.interestEntryID == e.id || $0.feeEntryID == e.id }
+        }
+        let inStash = stashes.contains { s in s.moves.contains { $0.entryID == e.id || $0.interestEntryID == e.id } }
+        return inLoan || inStash
+    }
+
+    /// Merges open loans with the same person, sheet and direction into one: the date of the latest loan,
+    /// principal and fees added together, repayments combined.
+    @discardableResult
+    func mergeLoans(_ ids: [UUID], store: Store) -> Bool {
+        let group = loans.filter { ids.contains($0.id) && !$0.isClosed }.sorted { $0.date < $1.date }
+        guard group.count >= 2, group.count == ids.count, let base = group.first,
+              group.allSatisfy({ $0.sheetID == base.sheetID && $0.lent == base.lent
+                  && $0.person.trimmed.compare(base.person.trimmed, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame })
+        else { return false }
+        var m = base
+        m.date = group.last?.date ?? base.date
+        m.principal = group.reduce(0) { $0 + $1.principal }
+        let fees = group.reduce(0.0) { $0 + ($1.fee ?? 0) }
+        m.fee = fees > 0.004 ? fees : nil
+        m.feeEntryID = nil
+        m.repayments = group.flatMap(\.repayments).sorted { $0.date < $1.date }
+        var notes: [String] = []
+        for n in group.map(\.note) where !n.trimmed.isEmpty && !notes.contains(n.trimmed) { notes.append(n.trimmed) }
+        m.note = notes.joined(separator: " · ")
+        let gone = group.dropFirst().compactMap(\.entryID) + group.compactMap(\.feeEntryID)
+        if !gone.isEmpty { store.deleteEntries(gone, in: base.sheetID) }
+        store.upsertEntry(Self.principalEntry(m), in: base.sheetID)
+        loans.removeAll { l in group.contains { $0.id == l.id } }
+        loans.append(m)
+        return true
     }
 
     func deleteRepayment(_ loanID: UUID, _ repaymentID: UUID, store: Store) {
@@ -182,13 +220,14 @@ final class ExtrasStore: ObservableObject {
         let gone = [r.entryID, r.interestEntryID, r.feeEntryID].compactMap { $0 }
         if !gone.isEmpty { store.deleteEntries(gone, in: sheetID) }
         loans[i].repayments.removeAll { $0.id == repaymentID }
+        if loans[i].outstanding > 0.004 { loans[i].closed = nil }
         if wasSettled {
             // The loan is open again: bring back the original entry and the remaining repayment entries.
             var l = loans[i]
             let pe = Self.principalEntry(l)
             l.entryID = pe.id
             store.upsertEntry(pe, in: sheetID)
-            for j in l.repayments.indices {
+            for j in l.repayments.indices where l.repayments[j].amount > 0.004 {
                 let e = Self.repaymentEntry(l, l.repayments[j])
                 l.repayments[j].entryID = e.id
                 store.upsertEntry(e, in: sheetID)

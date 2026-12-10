@@ -16,6 +16,8 @@ final class Store: ObservableObject {
     @Published var overviewSheetIDs: [UUID]?
     /// Addresses of places, keyed by the lowercased place name.
     @Published var placeAddresses: [String: String] = [:]
+    /// Saved order of category group names; groups not listed follow A to Z.
+    @Published var categoryGroupOrder: [String]?
     @Published var currencyCode: String = Locale.current.currency?.identifier ?? "USD"
 
     private var bag = Set<AnyCancellable>()
@@ -33,6 +35,7 @@ final class Store: ObservableObject {
         var feeCategoryID: UUID?
         var overviewSheetIDs: [UUID]?
         var placeAddresses: [String: String]?
+        var categoryGroupOrder: [String]?
     }
 
     private static var fileURL: URL { URL.documentsDirectory.appending(path: "costtracker.json") }
@@ -66,6 +69,7 @@ final class Store: ObservableObject {
         feeCategoryID = snap.feeCategoryID
         overviewSheetIDs = snap.overviewSheetIDs
         placeAddresses = snap.placeAddresses ?? [:]
+        categoryGroupOrder = snap.categoryGroupOrder
         Theme.storeRibbon(snap.ribbonHex)
     }
 
@@ -74,7 +78,8 @@ final class Store: ObservableObject {
     func makeSnapshot() -> Snapshot {
         Snapshot(sheets: sheets, groups: groups, categories: categories, icons: icons,
                  currencyCode: currencyCode, places: places, budget: budget, ribbonHex: ribbonHex,
-                 feeCategoryID: feeCategoryID, overviewSheetIDs: overviewSheetIDs, placeAddresses: placeAddresses)
+                 feeCategoryID: feeCategoryID, overviewSheetIDs: overviewSheetIDs, placeAddresses: placeAddresses,
+                 categoryGroupOrder: categoryGroupOrder)
     }
 
     /// Every photo-icon file, by file name, so a backup carries the artwork too.
@@ -101,9 +106,11 @@ final class Store: ObservableObject {
     func save() {
         let snap = Snapshot(sheets: sheets, groups: groups, categories: categories,
                             icons: icons, currencyCode: currencyCode, places: places, budget: budget, ribbonHex: ribbonHex, feeCategoryID: feeCategoryID,
-                            overviewSheetIDs: overviewSheetIDs, placeAddresses: placeAddresses)
+                            overviewSheetIDs: overviewSheetIDs, placeAddresses: placeAddresses,
+                 categoryGroupOrder: categoryGroupOrder)
         guard let data = try? JSONEncoder().encode(snap) else { return }
         try? data.write(to: Self.fileURL, options: .atomic)
+        writeWidgetSnapshot()   // keeps the Home Screen widget in step (StoreWidget.swift)
     }
 
     private func seedDefaults() {
@@ -694,13 +701,20 @@ extension Store {
 extension Store {
     /// Distinct category group names (case-insensitive), A to Z.
     var categoryGroupNames: [String] {
-        var out: [String] = []
+        var found: [String] = []
         for c in categories {
             let g = (c.groupName ?? "").trimmed
             guard !g.isEmpty else { continue }
-            if !out.contains(where: { $0.compare(g, options: .caseInsensitive) == .orderedSame }) { out.append(g) }
+            if !found.contains(where: { $0.compare(g, options: .caseInsensitive) == .orderedSame }) { found.append(g) }
         }
-        return out.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let alpha = found.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        var out: [String] = []
+        for g in categoryGroupOrder ?? [] {
+            if let m = alpha.first(where: { $0.compare(g, options: .caseInsensitive) == .orderedSame }), !out.contains(m) { out.append(m) }
+        }
+        let rest = alpha.filter { !out.contains($0) }
+        out.append(contentsOf: rest)
+        return out
     }
 }
 

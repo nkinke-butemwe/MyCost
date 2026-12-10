@@ -476,9 +476,8 @@ struct TransferView: View {
     }
 
     private var parsedAmount: Double? {
-        guard let value = Double(amountText.trimmed.replacingOccurrences(of: Locale.current.decimalSeparator ?? ".", with: ".")),
-              value.isFinite, value > 0 else { return nil }
-        return value
+        guard let v = AmountMath.evaluate(amountText), v > 0 else { return nil }
+        return (v * 100).rounded() / 100
     }
     private var canSave: Bool {
         parsedAmount != nil && fromID != nil && toID != nil && fromID != toID
@@ -491,10 +490,7 @@ struct TransferView: View {
                 Section("Amount") {
                     HStack {
                         Text(Store.currencySymbol(for: fromCode)).foregroundStyle(.secondary)
-                        TextField("Amount", text: $amountText)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                            .focused($focused)
+                        CalcField(placeholder: "Amount", text: $amountText)
                     }
                 }
                 .listRowBackground(Theme.card)
@@ -503,9 +499,7 @@ struct TransferView: View {
                         Text("Fee").foregroundStyle(.secondary)
                         Spacer()
                         Text(Store.currencySymbol(for: fromCode)).foregroundStyle(.secondary)
-                        TextField("0", text: $feeText)
-                            .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
-                            .autocorrectionDisabled().frame(maxWidth: 120).focused($focused)
+                        CalcField(placeholder: "0", text: $feeText).frame(maxWidth: 120)
                     }
                 } footer: {
                     Text(AmountMath.fee(feeText).invalid ? "Check the fee calculation." : "Optional charge, paid from the From sheet and kept with the transfer.")
@@ -532,9 +526,7 @@ struct TransferView: View {
                             Text("Received").foregroundStyle(.secondary)
                             Spacer()
                             Text(Store.currencySymbol(for: toCode)).foregroundStyle(.secondary)
-                            TextField("Amount received", text: $receivedText)
-                                .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
-                                .autocorrectionDisabled().frame(maxWidth: 160).focused($focused)
+                            CalcField(placeholder: "Amount received", text: $receivedText).frame(maxWidth: 160)
                         }
                     } header: { Text("Currency conversion") } footer: {
                         Text(unsupportedPair
